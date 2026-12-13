@@ -4,6 +4,8 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import time
+import tarfile
 
 import albumentations as A
 import numpy as np
@@ -35,6 +37,7 @@ def parse_args():
     parser.add_argument('--backbone_repo', help='Relocated backbone source with identical contents')
     parser.add_argument('--backbone_checkpoint', help='Relocated backbone weights with identical hash')
     parser.add_argument('--no_visuals', action='store_true')
+    parser.add_argument('--benchmark', action='store_true', help='Three-pass CPU-input to CPU-output timing, batch 1')
     return parser.parse_args()
 
 
@@ -75,6 +78,90 @@ def summarize_errors(errors):
                              for threshold in (2, 3, 4)})
 
 
+def benchmark_detector(model, backbone, dataset, args, output, checkpoint_path, split):
+    """原生预处理在计时外；包括传输、DINO特征和十帧检测，不读取参考参与推理。"""
+    from torch.utils.data import default_collate
+    ids = [(dataset[i]['patient_name'], i) for i in range(len(dataset))]
+    ids.sort()
+    device = torch.device(args.device)
+    if device.type != 'cuda':
+        raise ValueError('The inference benchmark requires CUDA')
+
+    def prepare(index):
+        return default_collate([dataset[index]])['video']
+
+    def infer(video):
+        video = video.to(device).float()
+        B, T, C, H, W = video.shape
+        features, cls = process_features(backbone, video.reshape(B*T, C, H, W), B, T, H, W)
+        return model(features, cls, infer_mode=True).cpu().numpy()
+
+    with torch.inference_mode():
+        for _, index in ids[:3]:
+            infer(prepare(index))
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        rows = {sid: dict(id=sid, seconds=[]) for sid, _ in ids}
+        for repeat in range(3):
+            for sid, index in ids:
+                video = prepare(index)
+                torch.cuda.synchronize(device)
+                started = time.perf_counter()
+                prediction = infer(video)
+                torch.cuda.synchronize(device)
+                elapsed = time.perf_counter()-started
+                if not np.isfinite(prediction).all():
+                    raise FloatingPointError('Nonfinite benchmark prediction')
+                rows[sid].update(frames=video.shape[1], query_points=3)
+                rows[sid]['seconds'].append(elapsed)
+            print(json.dumps(dict(benchmark_pass=repeat+1, videos=len(ids))), flush=True)
+    rows = list(rows.values())
+    for row in rows:
+        row['mean_seconds'] = float(np.mean(row['seconds']))
+    props = torch.cuda.get_device_properties(device)
+    source = Path(__file__).resolve().parent
+    paths = [Path(__file__).resolve(), source/'train.py', *sorted((source/'models').rglob('*.py')),
+             *sorted((source/'dataset').glob('*.py'))]
+    paths = sorted(set(p for p in paths if p.is_file()))
+    result = dict(split=split, task='landmark_detector', repeats=3, batch_size=1, warmup_ids=[sid for sid, _ in ids[:3]],
+        videos=rows, timing='prepared CPU native input to CPU prediction; includes transfers/features/detection; excludes disk and metrics',
+        ait_seconds=float(np.mean([r['mean_seconds'] for r in rows])),
+        milliseconds_per_frame=1000*sum(r['mean_seconds'] for r in rows)/sum(r['frames'] for r in rows),
+        peak_allocated_gib=torch.cuda.max_memory_allocated(device)/2**30,
+        peak_reserved_gib=torch.cuda.max_memory_reserved(device)/2**30,
+        gpu=dict(name=props.name, uuid=str(props.uuid)), torch_version=torch.__version__,
+        resolution=args.image_size, precision='native FP32', checkpoint_sha256=file_sha(checkpoint_path),
+        backbone_sha256=file_sha(args.backbone_checkpoint), manifest_sha256=dataset.manifest_sha256,
+        source_sha256={str(p.relative_to(source)):file_sha(p) for p in paths}, command=sys.argv)
+    (output/'benchmark.json').write_text(json.dumps(result, indent=2, allow_nan=False)+'\n')
+    with tarfile.open(output/'benchmark_source.tar.gz', 'w:gz') as archive:
+        for path in paths:
+            archive.add(path, arcname=str(path.relative_to(source)))
+    print(json.dumps({k:v for k,v in result.items() if k not in ('videos', 'source_sha256')}, indent=2))
+
+
+def landmark_coordinate_metrics(prediction, reference, transforms, image_size):
+    """追加共同256尺度阈值与逐点时间中位误差，保持原生位置等权汇总。"""
+    difference_mm = np.einsum('nij,ntpj->ntpi', transforms[:, :2, :2], prediction-reference)
+    side_mm = np.linalg.norm(transforms[:, :2, 0], axis=1)*(image_size[-1]-1)
+    canonical = difference_mm*256/side_mm[:, None, None, None]
+    distances = {'l1':np.abs(canonical).sum(-1), 'l2':np.linalg.norm(canonical, axis=-1)}
+    groups = {'all_frames':(slice(None), slice(None)), 'endpoint':([0, 9], slice(None)),
+              'middle':(slice(1, 9), slice(None)), **{f'point_{i}':(slice(None), slice(i, i+1)) for i in range(3)}}
+    output = {}
+    for name, (times, points) in groups.items():
+        values = {}
+        for norm, error in distances.items():
+            selected = error[:, times, :][:, :, points]
+            thresholds = (1, 2, 4) if norm == 'l1' else (1, 2, 4, 8, 16)
+            for threshold in thresholds:
+                values[f'{norm}_delta_{threshold}'] = float((selected < threshold).mean())
+            values[f'{norm}_delta_avg'] = float(np.mean([values[f'{norm}_delta_{t}'] for t in thresholds]))
+            values[f'{norm}_mte'] = float(np.median(selected, axis=1).mean())
+        output[name] = values
+    return output
+
+
 def main():
     cli = parse_args()
     checkpoint_path = resolve_checkpoint(cli.checkpoint)
@@ -101,6 +188,11 @@ def main():
         output = checkpoint_path.parent / output
     output = output / cli.split
     output.mkdir(parents=True, exist_ok=True)
+    if cli.benchmark:
+        if cli.batch_size != 1 or args.data_type != 'echoxflow':
+            raise ValueError('Benchmark requires EchoXFlow and --batch_size 1')
+        benchmark_detector(model, backbone, dataset, args, output, checkpoint_path, cli.split)
+        return
     collected = {key: [] for key in ('pred', 'reference', 'error_mm', 'label_frame_indices', 'patient_name')}
     if args.data_type == 'echoxflow':
         collected.update({key: [] for key in ('input_to_mm', 'frame_indices', 'timestamps_seconds')})
@@ -155,6 +247,12 @@ def main():
                    evaluation_command=sys.argv)
     if errors.shape[1] > 2:
         metrics['middle'] = summarize_errors(errors[:, 1:-1])
+    if args.data_type == 'echoxflow':
+        coordinate = landmark_coordinate_metrics(arrays['pred'], arrays['reference'], arrays['input_to_mm'], args.image_size)
+        for name in ('all_frames', 'endpoint', 'middle'):
+            metrics[name].update(coordinate[name])
+        for i in range(3):
+            metrics['per_point'][str(i)].update(coordinate[f'point_{i}'])
     np.savez_compressed(output / 'predictions.npz', **arrays)
     metrics['predictions_sha256'] = file_sha(output / 'predictions.npz')
     (output / 'metrics.json').write_text(json.dumps(metrics, indent=2, allow_nan=False) + '\n')

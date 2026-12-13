@@ -508,7 +508,11 @@ def main():
                       cuda_visible_devices=os.environ.get('CUDA_VISIBLE_DEVICES'),
                       gpu=torch.cuda.get_device_name() if torch.cuda.is_available() else None,
                       effective_batch_size=args.batch_size * args.grad_accum_steps,
-                      train_videos=len(train_dataset), val_videos=len(val_dataset))
+                      train_videos=len(train_dataset), val_videos=len(val_dataset),
+                      model_parameters=sum(p.numel() for p in model.parameters()),
+                      backbone_parameters=sum(p.numel() for p in backbone.parameters()),
+                      trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
+                      training_images_per_epoch=len(train_dataset)*args.frame_num)
     start_epoch, best_value, best_epoch = 0, float('inf'), None
     if args.resume:
         checkpoint = torch.load(args.resume, map_location='cpu', weights_only=False)
@@ -546,7 +550,11 @@ def main():
         for epoch in range(start_epoch, args.epochs):
             started = time.monotonic()
             learning_rate = scheduler.get_last_lr()[0]
+            if str(args.device).startswith('cuda'):
+                torch.cuda.reset_peak_memory_stats()
             train_metrics = train(model, backbone, train_loader, optimizer, args.device, epoch, writer, scaler, args)
+            training_seconds = time.monotonic()-started
+            training_peak_gib = torch.cuda.max_memory_allocated()/2**30 if str(args.device).startswith('cuda') else 0.
             val_metrics = validate(model, backbone, val_loader, args.device, epoch, writer, args)
             scheduler.step()
             improved = val_metrics[best_metric] < best_value
@@ -563,7 +571,9 @@ def main():
                 logging.info('Best detector checkpoint: epoch=%d MRE=%.4f mm', epoch+1, best_value)
             with (results / 'metrics.jsonl').open('a') as stream:
                 stream.write(json.dumps(dict(epoch=epoch+1, learning_rate=learning_rate,
-                                             seconds=time.monotonic()-started, train=train_metrics, val=val_metrics),
+                                             seconds=time.monotonic()-started, train=train_metrics, val=val_metrics,
+                                             training_seconds=training_seconds, training_peak_allocated_gib=training_peak_gib,
+                                             training_image_access=len(train_dataset)*args.frame_num),
                                         allow_nan=False) + '\n')
             writer.flush()
         logging.info('Training completed: %d epochs; best epoch=%d, MRE=%.4f mm', args.epochs, best_epoch+1, best_value)

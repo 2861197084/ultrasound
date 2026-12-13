@@ -1,0 +1,23 @@
+{
+  "raw_root": "/root/ultrasound/data/echoxflow/raw",
+  "output_dir": "data/echoxflow_a4c_cycle3_systolemid",
+  "data_revision": "d907c536cae16750b9e46f269a27befd4979ebdd",
+  "view": "4ch",
+  "folds": {"train": [0, 1, 2], "validation": [3], "test": [4]},
+  "image_size": 448,
+  "phase_method": "median3_area_peaks_consecutive_QRS",
+  "mask_selection": "ED_systolemid_ES",
+  "alignment_tolerance_frames": 0.5,
+  "alignment_epsilon_seconds": 0.000001,
+  "qa": {
+    "weak_contraction_ratio": 0.95,
+    "ed_global_max_ratio": 0.9,
+    "minimum_systole_seconds": 0.08,
+    "maximum_qrs_offset_rr": 0.2,
+    "maximum_coverage_rr": 1.2,
+    "maximum_systole_rr": 0.8,
+    "maximum_gap_median_dt": 1.5,
+    "mask_area_relative_error": 0.08
+  },
+  "preview": {"seed": 20261014, "count": 6, "unflagged_count": 3, "playback_speed": 0.25}
+}

@@ -142,13 +142,14 @@ def landmark_indices(contours, ed):
 
 
 def prepare_sample(job, raw, destination, records, arrays):
-    link, fold = job
+    link, fold = job[:2]
+    fixed = job[2] if len(job) == 3 else None
     aid = link["recording_links/source_recording_id"]
     bid = link["recording_links/linked_recording_id"]
-    sid = f"{aid}_4ch"
+    sid = fixed["id"] if fixed else f"{aid}_4ch"
     annotation = records[aid]
     video_record = records[bid]
-    if annotation["recordings/exam_id"] != video_record["recordings/exam_id"]:
+    if fixed is None and annotation["recordings/exam_id"] != video_record["recordings/exam_id"]:
         return None, dict(sample_id=sid, annotation_recording=aid, video_recording=bid,
                           annotation_exam=annotation["recordings/exam_id"],
                           video_exam=video_record["recordings/exam_id"], fold=fold,
@@ -167,12 +168,28 @@ def prepare_sample(job, raw, destination, records, arrays):
     time_path = link["recording_links/linked_timestamps_array_path"]
     frame_path = link["recording_links/linked_frames_array_path"]
     bt = read(vg, bid, time_path)
-    identity = dict(sample_id=sid, exam_id=annotation["recordings/exam_id"],
+    identity = dict(sample_id=sid, exam_id=video_record["recordings/exam_id"] if fixed else annotation["recordings/exam_id"],
                     annotation_recording=aid, video_recording=bid, fold=fold)
-    selection = sample_indices(contours, ct, bt)
-    if selection is None:
-        return None, dict(identity, reason="fewer_than_10_real_frames")
-    phases, phase_info, frame_ids, ref_ids, time_errors, tolerance = selection
+    if fixed is not None:
+        phases = np.asarray(fixed["phase"]["contour_indices"][:2])
+        ed, es = fixed["phase"]["video_indices"][:2]
+        if es-ed+1 < 10:
+            return None, dict(identity, reason="fewer_than_10_real_frames")
+        frame_ids = np.rint(np.linspace(ed,es,10)).astype(np.int64)
+        distances = abs(bt[frame_ids,None]-ct[None,:])
+        ref_ids = distances.argmin(1)
+        ref_ids[[0,-1]] = phases
+        time_errors = abs(bt[frame_ids]-ct[ref_ids])
+        tolerance = float(np.median(np.diff(ct))*.5+1e-6)
+        if (time_errors > tolerance).any() or len(np.unique(frame_ids)) != 10:
+            raise ValueError(f"Frozen-cycle landmark timestamp alignment failed: {sid}")
+        phase_info = dict(method="frozen_cycle3_protocol", cycle_phase=fixed["phase"],
+                          label_status="software_area_and_QRS_phase_proxy")
+    else:
+        selection = sample_indices(contours, ct, bt)
+        if selection is None:
+            return None, dict(identity, reason="fewer_than_10_real_frames")
+        phases, phase_info, frame_ids, ref_ids, time_errors, tolerance = selection
     points = landmark_indices(contours, int(phases[0]))
     xy_m = contours[ref_ids][:, ::5][:, points].astype(np.float64)
     panel = next(p for p in ag.attrs["recording_manifest"]["linked_panels"]
@@ -186,6 +203,11 @@ def prepare_sample(job, raw, destination, records, arrays):
     side = max(xr[1] - xr[0], yr[1] - yr[0])
     xc, yc = sum(xr) / 2, sum(yr) / 2
     grid = CartesianGrid((224, 224), (xc-side/2, xc+side/2), (yc-side/2, yc+side/2))
+    if fixed is not None:
+        meta = fixed["grid"]
+        x, y = meta["origin_m"]
+        side = meta["side_m"]
+        grid = CartesianGrid((224,224), (x,x+side), (y,y+side))
     xy = physical_points_to_pixels(xy_m, grid).reshape(10, 3, 2)
     radius, angle = np.linalg.norm(xy_m, axis=-1), np.arctan2(xy_m[..., 0], xy_m[..., 1])
     if (not np.isfinite(xy).all() or xy.min() < 0 or xy.max() > 223
@@ -231,7 +253,14 @@ def main():
     parser.add_argument("--raw", type=Path, default=ROOT / "data/echoxflow/raw")
     parser.add_argument("--output", type=Path, default=ROOT / "data/semiechotracker/echoxflow")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--cycle-protocol", type=Path, help="Frozen cycle metadata owned by this project")
     args = parser.parse_args()
+    protocol = None
+    if args.cycle_protocol:
+        args.cycle_protocol = args.cycle_protocol.resolve()
+        if not args.cycle_protocol.is_relative_to(PROJECT) or not args.output.resolve().is_relative_to(PROJECT):
+            raise ValueError("Cycle protocol and derived data must remain inside SemiEchoTracker")
+        protocol = json.loads(args.cycle_protocol.read_text())
     if args.output.exists():
         raise FileExistsError(f"不覆盖已有派生数据: {args.output}")
     catalog = json.loads((args.raw / "croissant.json").read_text())
@@ -264,6 +293,15 @@ def main():
         jobs.append((links[0], group_folds.pop()))
         excluded.extend(dict(link_id=l["recording_links/link_id"], reason="duplicate_video_content",
                              selected_link=links[0]["recording_links/link_id"]) for l in links[1:])
+    if protocol is not None:
+        links = {row["recording_links/link_id"]: row for row in sets["recording_links"]}
+        jobs, excluded = [], []
+        for item in protocol["records"]:
+            link = links[item["link_id"]]
+            raw_hash = arrays[link["recording_links/linked_frame_array_id"]]["arrays/data_sha256"]
+            if raw_hash != item["video_sha256"] or folds[item["exam_id"]] != item["fold"]:
+                raise ValueError("Frozen cycle metadata differs from raw video or official fold")
+            jobs.append((link,item["fold"],item))
     jobs.sort(key=lambda job: job[0]["recording_links/source_recording_id"])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".echoxflow-", dir=args.output.parent) as temporary:
@@ -298,6 +336,10 @@ def main():
             reference="EchoXFlow software contours; estimated ED/ES; not expert anatomical landmark annotations",
             samples=prepared, exclusions=excluded,
         )
+        if protocol is not None:
+            manifest.update(cycle_protocol_sha256=file_sha(args.cycle_protocol),
+                            common_cycle_sequences=len(protocol["records"]),
+                            backbone_condition="public DINOv2 ViT-S/14; guided-DINOv2 unavailable")
         (destination / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
         destination.rename(args.output)
     print(json.dumps(dict(output=str(args.output), counts=manifest["counts"], exam_counts=manifest["exam_counts"],

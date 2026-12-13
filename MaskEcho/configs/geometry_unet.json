@@ -1,0 +1,19 @@
+{
+  "data_root": "data/echoxflow_a4c_k1",
+  "run_dir": "runs/geometry_unet_seed0",
+  "seed": 0,
+  "image_size": 448,
+  "channels": [32, 64, 128, 256, 512],
+  "batch_size": 8,
+  "epochs": 100,
+  "learning_rate": 0.0003,
+  "weight_decay": 0.0001,
+  "rotation_degrees": 10.0,
+  "translation_fraction": 0.05,
+  "scale_range": [0.9, 1.1],
+  "num_workers": 0,
+  "cpu_threads": 4,
+  "precision": "bfloat16",
+  "preview_videos": 6,
+  "threshold": 0.5
+}

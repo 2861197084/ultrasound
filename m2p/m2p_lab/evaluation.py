@@ -164,48 +164,71 @@ def aggregate_echo_records(rows):
 
 
 @torch.inference_mode()
-def evaluate_echoxflow(model, manifest, label, raw=False):
+def evaluate_echoxflow(model, manifest, label, raw=False, split="test"):
     import zarr
-    records = [record for record in manifest["records"] if record["split"] == "test"]
-    destination = runtime.RUN / "evaluation" / label
+    if split not in ("validation", "test"):
+        raise ValueError("EchoXFlow evaluation requires validation or test split")
+    records = [record for record in manifest["records"] if record["split"] == split]
+    if not records:
+        raise ValueError(f"EchoXFlow evaluation split is empty: {split}")
+    destination = runtime.RUN / "evaluation"
+    if split != "test":
+        destination = destination / split
+    destination = destination / label
     destination.mkdir(parents=True, exist_ok=True)
     fingerprint = evaluation_fingerprint(model, raw)
     fingerprint.update(data_fingerprint=manifest["fingerprint"], coordinate_size=256,
                        echo_source=file_sha(ROOT / "m2p_lab/echoxflow.py"))
+    if split != "test":
+        fingerprint["split"] = split
     summary_path, identity_path = destination / "summary.json", destination / "fingerprint.json"
     if summary_path.exists():
         if not identity_path.exists() or json.loads(identity_path.read_text()) != fingerprint:
             raise RuntimeError("Saved EchoXFlow evaluation differs from the current model/data/protocol")
         previous = json.loads(summary_path.read_text())
         if [row["id"] for row in previous["sequences"]] != [record["id"] for record in records]:
-            raise RuntimeError("Saved evaluation does not cover the fixed test set")
+            raise RuntimeError(f"Saved evaluation does not cover the fixed {split} set")
         event("echo_evaluation_reused", model=label, sequences=len(records))
         return previous
     atomic_json(identity_path, fingerprint)
     rows = []
     size = model.config["eval_size"]
+    cycle_mode = bool(model.config.get("cycle_protocol"))
     for number, record in enumerate(records, 1):
         group = zarr.open_group(str(runtime.RUN / record["cache"]), mode="r")
         references, valid = group["reference_points_m"][:], group["reference_valid"][:]
-        queries, ids = reference_queries(references, valid, record["grid"], size)
+        if cycle_mode:
+            from .echoxflow import physical_to_pixels, pixels_to_physical
+            ids = np.flatnonzero(valid[0] & valid[1:].any(0))
+            queries = np.column_stack((np.zeros(len(ids)), physical_to_pixels(references[0, ids], record["grid"], size))).astype(np.float32)
+        else:
+            queries, ids = reference_queries(references, valid, record["grid"], size)
         # Targets remain outside the model; only the query positions enter track().
         video = torch.from_numpy(group["frames"][:]).unsqueeze(1).expand(-1, 3, -1, -1).float() / 255
         tracks, confidence = model.track(video, torch.from_numpy(queries), raw=raw,
                                          chunk_size=model.config.get("eval_chunk_size", 1))
-        measured = echo_point_metrics(tracks.numpy(), references[:, ids], valid[:, ids],
-                                      queries[:, 0], record["grid"], size)
+        if cycle_mode:
+            measured = cycle_point_metrics(pixels_to_physical(tracks.numpy(), record["grid"], size),
+                references[:, ids], valid[:, ids], np.asarray(record["wall_layers"])[ids],
+                record["es_index"], record.get("comparison_frame_indices", record["mask_frame_indices"]),
+                record["grid"]["side_m"], include_displacement="comparison_frame_indices" in record)
+        else:
+            measured = echo_point_metrics(tracks.numpy(), references[:, ids], valid[:, ids],
+                                          queries[:, 0], record["grid"], size)
         row = dict(id=record["id"], exam_id=record["exam_id"], view=record["view"], **measured)
         rows.append(row)
+        extra = dict(raw_frame_indices=np.arange(record["first_video_frame"], record["first_video_frame"]+record["frames"]),
+                     timestamps=group["timestamps"][:]) if cycle_mode else {}
         np.savez_compressed(destination / (record["id"] + "_tracks.npz"), tracks_xy=tracks.numpy(),
-                            query_txy=queries, reference_point_indices=ids, confidence=confidence.numpy())
+                            query_txy=queries, reference_point_indices=ids, confidence=confidence.numpy(), **extra)
         atomic_json(destination / "progress.json", dict(completed=number, total=len(records), last=row))
         event("echo_evaluation_video", model=label, completed=number, total=len(records), **row)
         del video, tracks, confidence
-    aggregate = aggregate_echo_records(rows)
+    aggregate = aggregate_cycle_records(rows) if cycle_mode else aggregate_echo_records(rows)
     result = dict(summary={k: v for k, v in aggregate.items() if k != "exams"}, exams=aggregate["exams"], sequences=rows,
-                  data_fingerprint=manifest["fingerprint"], query_mode="first_valid",
+                  data_fingerprint=manifest["fingerprint"], query_mode="ED1" if cycle_mode else "first_valid",
                   normalized_coordinate_size=256, metric_aggregation="sequence mean then examination mean",
-                  reference_kind=manifest["reference_kind"], masks_used_at_inference=False)
+                  reference_kind=manifest["reference_kind"], masks_used_at_inference=False, split=split)
     atomic_json(summary_path, result)
     guard_disk(model.config)
     event("echo_evaluation_finished", model=label, **result["summary"])
@@ -224,9 +247,299 @@ def compare_echoxflow(baseline, trained, cfg):
     indices = rng.integers(len(before), size=(cfg["bootstrap_samples"], len(before)))
     changes = {}
     for key in baseline["summary"]["metrics"]:
-        differences = np.array([b[key] - a[key] for a, b in zip(before, after)])
+        differences = np.array([(b["strata"]["whole/midwall"][key] - a["strata"]["whole/midwall"][key])
+                                if "strata" in a else b[key] - a[key] for a, b in zip(before, after)])
         interval = np.quantile(differences[indices].mean(1), [0.025, 0.975])
         changes[key] = dict(trained_minus_baseline=float(differences.mean()), ci95=interval.tolist())
     return dict(baseline=baseline["summary"], trained=trained["summary"], paired_changes=changes,
                 bootstrap_unit="examination", bootstrap_samples=cfg["bootstrap_samples"], seed=cfg["seed"],
                 data_fingerprint=baseline["data_fingerprint"], reference_kind=baseline["reference_kind"])
+
+
+def cycle_point_metrics(prediction_m, reference_m, reference_valid, wall_layer, es_index,
+                        mask_indices, side_m, *, include_displacement=False):
+    """共同周期指标；mask_indices 是评测排除位置，不是训练标注访问表。"""
+    pred, ref = np.asarray(prediction_m), np.asarray(reference_m)
+    valid = np.asarray(reference_valid, bool).copy()
+    layers = np.asarray(wall_layer)
+    if pred.shape != ref.shape or pred.shape[:-1] != valid.shape or pred.ndim != 3:
+        raise ValueError("Expected matching [T,N,2] tracks and [T,N] validity")
+    if pred.shape[-1] != 2 or layers.shape != (pred.shape[1],) or side_m <= 0:
+        raise ValueError("Invalid coordinate scale or wall layers")
+    if not np.isfinite(pred).all() or not np.isfinite(ref[valid]).all():
+        raise ValueError("Nonfinite predicted or valid reference coordinates")
+    if not 0 < es_index < len(pred) - 1:
+        raise ValueError("ES must lie strictly inside the full cardiac cycle")
+    valid &= valid[0:1]
+    valid[0] = False
+    delta = np.where(valid[..., None], pred - ref, 0)
+    l2_mm = np.linalg.norm(delta, axis=-1) * 1000
+    canonical = delta * (256 / side_m)
+    distances = {"l1": np.abs(canonical).sum(-1), "l2": np.linalg.norm(canonical, axis=-1)}
+    times = np.arange(len(pred))
+    phases = {"whole": times > 0, "systole": (times > 0) & (times <= es_index),
+              "diastole": times > es_index, "unlabelled": ~np.isin(times, mask_indices) & (times > 0)}
+    groups = {"midwall": layers == 2, "all_layers": np.ones(len(layers), bool),
+              "boundary": np.isin(layers, [0, 4]), "internal": np.isin(layers, [1, 2, 3])}
+    strata, selections = {}, []
+    for phase, selected_times in phases.items():
+        for group, selected_points in groups.items():
+            eligible = valid & selected_times[:, None] & selected_points[None]
+            selections.append((f"{phase}/{group}", eligible))
+    displacement_thresholds = None
+    if include_displacement:
+        midwall = valid & (layers == 2)[None]
+        displacement = np.linalg.norm(ref - ref[0:1], axis=-1) * 1000
+        displacement_thresholds = np.quantile(displacement[midwall], [.25, .5, .75]).tolist()
+        selections.append(("displacement_q4/midwall", midwall & (displacement >= displacement_thresholds[-1])))
+    for name, eligible in selections:
+        if not eligible.any():
+            continue
+        scores = {"epe_mm": float(l2_mm[eligible].mean()),
+                      "evaluated_positions": int(eligible.sum()),
+                      "query_points": int((eligible.any(0)).sum())}
+        for threshold in (2, 3, 4):
+            scores[f"sdr_{threshold}_mm"] = float((l2_mm[eligible] <= threshold).mean())
+        for norm, error in distances.items():
+            thresholds = (1, 2, 4) if norm == "l1" else (1, 2, 4, 8, 16)
+            for threshold in thresholds:
+                scores[f"{norm}_delta_{threshold}"] = float((error[eligible] < threshold).mean())
+            scores[f"{norm}_delta_avg"] = float(np.mean([scores[f"{norm}_delta_{x}"] for x in thresholds]))
+            scores[f"{norm}_mte"] = float(np.mean([np.median(error[eligible[:, p], p])
+                    for p in range(len(layers)) if eligible[:, p].any()]))
+            scores[f"{norm}_mean_error"] = float(error[eligible].mean())
+        strata[name] = scores
+    if "whole/midwall" not in strata:
+        raise ValueError("No valid middle-wall positions after excluding the query")
+    result = {**strata["whole/midwall"], "strata": strata}
+    if include_displacement:
+        result["displacement_thresholds_mm"] = displacement_thresholds
+    return result
+
+
+def aggregate_cycle_records(rows):
+    """先视频均值，再检查等权；保存每个检查，供配对 bootstrap 使用。"""
+    if not rows:
+        raise ValueError("No cycle evaluation records")
+    metric_keys = [k for k in rows[0]["strata"]["whole/midwall"]
+                   if k not in ("evaluated_positions", "query_points")]
+    strata_names = sorted(set.intersection(*(set(row["strata"]) for row in rows)))
+    exams = []
+    for exam_id in sorted({row["exam_id"] for row in rows}):
+        selected = [row for row in rows if row["exam_id"] == exam_id]
+        strata = {name: {key: float(np.mean([row["strata"][name][key] for row in selected]))
+                         for key in metric_keys} for name in strata_names}
+        exams.append({"exam_id": exam_id, "sequences": len(selected), "strata": strata})
+    strata = {name: {key: float(np.mean([exam["strata"][name][key] for exam in exams]))
+                     for key in metric_keys} for name in strata_names}
+    return {"metrics": strata["whole/midwall"], "strata": strata, "exams": exams,
+            "sequences": len(rows), "examinations": len(exams),
+            "evaluated_positions": sum(row["evaluated_positions"] for row in rows),
+            "query_points": sum(row["query_points"] for row in rows)}
+
+
+def landmark_initializations(path):
+    """读取共同检测器输出，只将 ED 预测转换为查询点；不读取参考坐标。"""
+    with np.load(path, allow_pickle=False) as data:
+        ids = data["patient_name"].astype(str)
+        prediction, transforms = data["pred"], data["input_to_mm"]
+        frames, times = data["frame_indices"], data["timestamps_seconds"]
+    if (len(set(ids)) != len(ids) or prediction.shape != (len(ids),10,3,2)
+            or transforms.shape != (len(ids),3,3) or frames.shape != (len(ids),10)
+            or times.shape != (len(ids),10) or not np.isfinite(prediction).all()):
+        raise ValueError("Invalid common detector prediction artifact")
+    query_m = (np.einsum("nij,nkj->nki",transforms[:,:2,:2],prediction[:,0]) + transforms[:,None,:2,2])/1000
+    return {sid: dict(query_m=query_m[i], raw_frames=frames[i], timestamps=times[i]) for i,sid in enumerate(ids)}
+
+
+@torch.inference_mode()
+def benchmark_echoxflow(model, manifest, split, initialization=None):
+    """独立计时：CPU 原生输入到 CPU 预测；前三视频预热，完整划分三遍。"""
+    from pathlib import Path
+    import time
+    import zarr
+    from .echoxflow import physical_to_pixels
+    records = sorted((r for r in manifest["records"] if r["split"] == split), key=lambda r: r["id"])
+    initial = None
+    if initialization is not None:
+        initialization = Path(initialization).resolve()
+        if not initialization.is_relative_to(ROOT):
+            raise ValueError("Use an independent local copy of detector predictions")
+        initial = landmark_initializations(initialization)
+        if set(initial) != {r["id"] for r in records}:
+            raise ValueError("Detector predictions must cover the exact split")
+    size = model.config["eval_size"]
+    model.eval()
+
+    def prepare(record):
+        group = zarr.open_group(str(runtime.RUN / record["cache"]), mode="r")
+        frames = group["frames"][:]
+        if initial is None:
+            valid = group["reference_valid"][:]
+            ids = np.flatnonzero(valid[0] & valid[1:].any(0) & (np.asarray(record["wall_layers"]) == 2))
+            xy = group["reference_points_m"][:][0, ids]
+        else:
+            selected = group["landmark_frames"][:]
+            supplied = initial[record["id"]]
+            if (not np.array_equal(selected + record["first_video_frame"], supplied["raw_frames"])
+                    or not np.allclose(group["timestamps"][:][selected], supplied["timestamps"], atol=1e-7, rtol=0)):
+                raise ValueError("Detector and tracker frames differ")
+            frames, xy = frames[selected], supplied["query_m"]
+        queries = np.column_stack((np.zeros(len(xy)), physical_to_pixels(xy, record["grid"], size))).astype(np.float32)
+        video = torch.from_numpy(frames).unsqueeze(1).expand(-1, 3, -1, -1).float() / 255
+        return video, torch.from_numpy(queries)
+
+    def infer(video, queries):
+        tracks, _ = model.track(video, queries, chunk_size=model.config.get("eval_chunk_size", 1))
+        return tracks.cpu().numpy()
+
+    for record in records[:3]:
+        infer(*prepare(record))
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    rows = {r["id"]: dict(id=r["id"], seconds=[]) for r in records}
+    for repeat in range(3):
+        for record in records:
+            video, queries = prepare(record)
+            torch.cuda.synchronize()
+            started = time.perf_counter()
+            prediction = infer(video, queries)
+            torch.cuda.synchronize()
+            elapsed = time.perf_counter() - started
+            if not np.isfinite(prediction).all():
+                raise FloatingPointError("Nonfinite benchmark prediction")
+            row = rows[record["id"]]
+            row.update(frames=len(video), query_points=len(queries))
+            row["seconds"].append(elapsed)
+        print(json.dumps(dict(benchmark_pass=repeat+1, videos=len(records))), flush=True)
+    rows = list(rows.values())
+    for row in rows:
+        row["mean_seconds"] = float(np.mean(row["seconds"]))
+    props = torch.cuda.get_device_properties(0)
+    result = dict(split=split, task="landmarks" if initial else "cycle_midwall", repeats=3,
+        warmup_ids=[r["id"] for r in records[:3]], videos=rows, batch_size=1,
+        timing="prepared CPU native input to CPU prediction; includes transfers/features/tracking; excludes disk and metrics",
+        ait_seconds=float(np.mean([r["mean_seconds"] for r in rows])),
+        milliseconds_per_frame=1000*sum(r["mean_seconds"] for r in rows)/sum(r["frames"] for r in rows),
+        peak_allocated_gib=torch.cuda.max_memory_allocated()/2**30,
+        peak_reserved_gib=torch.cuda.max_memory_reserved()/2**30,
+        gpu=dict(name=props.name, uuid=str(props.uuid)), torch_version=torch.__version__,
+        eval_size=size, precision="native BF16 autocast / FP32 coordinates", eval_chunk_size=model.config.get("eval_chunk_size", 1),
+        checkpoint_sha256=file_sha(runtime.RUN/"echoxflow/best.pt"),
+        manifest_sha256=file_sha(runtime.RUN/"echoxflow_manifest.json"),
+        initialization_sha256=file_sha(initialization) if initial else None,
+        source_sha256={p.name:file_sha(p) for p in (ROOT/"m2p_lab").glob("*.py")})
+    destination = runtime.RUN/"evaluation"/"benchmark"/split
+    atomic_json(destination/(result["task"]+".json"), result)
+    return result
+
+
+def landmark_point_metrics(prediction_m, reference_m, side_m=None):
+    difference = np.asarray(prediction_m)-np.asarray(reference_m)
+    error = np.linalg.norm(difference,axis=-1)*1000
+    if error.ndim not in (2,3) or error.shape[-2:] != (10,3) or not np.isfinite(error).all():
+        raise ValueError("Three-landmark evaluation requires finite [10,3,2] tracks")
+    distances = {}
+    if side_m is not None:
+        scale = np.asarray(side_m)
+        if np.any(scale <= 0) or not np.isfinite(scale).all():
+            raise ValueError("Physical side must be positive and finite")
+        canonical = difference*256/(scale[..., None, None, None] if scale.ndim else scale)
+        distances = dict(l1=np.abs(canonical).sum(-1), l2=np.linalg.norm(canonical, axis=-1))
+    def summarize(times, points):
+        values = error[..., times, :][..., points]
+        result = dict(mre_mm=float(values.mean()), std_mm=float(values.std(ddof=0)),
+            sdr_percent={f"{x}mm":float((values<=x).mean()*100) for x in (2,3,4)})
+        for norm, distance in distances.items():
+            selected = distance[..., times, :][..., points]
+            thresholds = (1,2,4) if norm == "l1" else (1,2,4,8,16)
+            for threshold in thresholds:
+                result[f"{norm}_delta_{threshold}"] = float((selected < threshold).mean())
+            result[f"{norm}_delta_avg"] = float(np.mean([result[f"{norm}_delta_{t}"] for t in thresholds]))
+            result[f"{norm}_mte"] = float(np.median(selected, axis=-2).mean())
+        return result
+    return dict(all_frames=summarize(slice(None), slice(None)), endpoint=summarize([0,-1], slice(None)),
+                middle=summarize(slice(1,-1), slice(None)),
+                per_point={str(i):summarize(slice(None), slice(i,i+1)) for i in range(3)}), error
+
+
+@torch.inference_mode()
+def evaluate_landmarks(model, manifest, initialization, split="test"):
+    """共同检测器初始化 + M2P；副表不使用真实初始点。"""
+    from pathlib import Path
+    import zarr
+    from .echoxflow import physical_to_pixels, pixels_to_physical
+    path = Path(initialization).resolve()
+    if not path.is_relative_to(ROOT):
+        raise ValueError("Copy the common detector artifact into this project's own inputs first")
+    initial = landmark_initializations(path)
+    destination = runtime.RUN / "evaluation" / ("landmarks_" + split)
+    destination.mkdir(parents=True, exist_ok=True)
+    size = model.config["eval_size"]
+    rows, all_pred, all_ref, all_ids, used, sides = [], [], [], [], set(), []
+    for record in manifest["records"]:
+        if record["split"] != split:
+            continue
+        group = zarr.open_group(str(runtime.RUN / record["cache"]), mode="r")
+        if "landmark_frames" not in group:
+            continue
+        sid = record["id"]
+        selected = group["landmark_frames"][:]
+        supplied = initial[sid]
+        raw_frames = selected + record["first_video_frame"]
+        if not np.array_equal(raw_frames, supplied["raw_frames"]) or not np.allclose(group["timestamps"][:][selected], supplied["timestamps"], atol=1e-7, rtol=0):
+            raise ValueError(f"Common detector and tracker used different actual frames: {sid}")
+        query = np.column_stack((np.zeros(3), physical_to_pixels(supplied["query_m"],record["grid"],size))).astype(np.float32)
+        video = torch.from_numpy(group["frames"][:][selected]).unsqueeze(1).expand(-1,3,-1,-1).float()/255
+        prediction, confidence = model.track(video,torch.from_numpy(query),chunk_size=model.config.get("eval_chunk_size",1))
+        prediction_m = pixels_to_physical(prediction.numpy(),record["grid"],size)
+        reference_m = group["landmark_reference_m"][:]
+        metrics, errors = landmark_point_metrics(prediction_m,reference_m,record["grid"]["side_m"])
+        rows.append(dict(id=sid,exam_id=record["exam_id"],**metrics))
+        all_pred.append(prediction_m);all_ref.append(reference_m);all_ids.append(sid);used.add(sid)
+        sides.append(record["grid"]["side_m"])
+    if used != set(initial):
+        raise ValueError("Common detector artifact must cover the exact three-landmark split")
+    measured, error = landmark_point_metrics(np.stack(all_pred),np.stack(all_ref),np.asarray(sides))
+    result = dict(model="共同检测器初始化＋M2P-DINOv2-B/14", split=split,
+        initialization_sha256=file_sha(path), initialization_source="SemiEchoTracker public DINOv2 detector",
+        checkpoint_sha256=file_sha(runtime.RUN / "echoxflow/best.pt"), data_fingerprint=manifest["fingerprint"],
+        **measured, sequences=rows)
+    np.savez_compressed(destination / "predictions.npz", ids=np.asarray(all_ids), tracks_m=np.stack(all_pred),
+                        reference_m=np.stack(all_ref), error_mm=error)
+    atomic_json(destination / "metrics.json",result)
+    return result
+
+
+@torch.inference_mode()
+def validation_cycle_epe(model, manifest):
+    """独立验证读取器：ED₁ 中层点，整周期 EPE；不保存预测，不参与反传。"""
+    import zarr
+    from .echoxflow import physical_to_pixels, pixels_to_physical
+    was_training = model.training
+    model.eval()
+    rows = []
+    size = model.config["eval_size"]
+    try:
+        for record in manifest["records"]:
+            if record["split"] != "validation":
+                continue
+            group = zarr.open_group(str(runtime.RUN / record["cache"]), mode="r")
+            references, valid = group["reference_points_m"][:], group["reference_valid"][:]
+            ids = np.flatnonzero((np.asarray(record["wall_layers"])==2) & valid[0] & valid[1:].any(0))
+            queries = np.column_stack((np.zeros(len(ids)),physical_to_pixels(references[0,ids],record["grid"],size))).astype(np.float32)
+            video = torch.from_numpy(group["frames"][:]).unsqueeze(1).expand(-1,3,-1,-1).float()/255
+            prediction, _ = model.track(video,torch.from_numpy(queries),chunk_size=model.config.get("eval_chunk_size",1))
+            prediction_m = pixels_to_physical(prediction.numpy(),record["grid"],size)
+            eligible = valid[:,ids].copy();eligible[0] = False
+            errors = np.linalg.norm(prediction_m-references[:,ids],axis=-1)[eligible]*1000
+            if not len(errors) or not np.isfinite(errors).all():
+                raise ValueError(f"Invalid cycle validation prediction: {record['id']}")
+            rows.append(dict(id=record["id"],exam_id=record["exam_id"],epe_mm=float(errors.mean())))
+    finally:
+        model.train(was_training)
+    if not rows:
+        raise ValueError("No independent cycle validation cases")
+    exams = {exam:np.mean([row["epe_mm"] for row in rows if row["exam_id"]==exam])
+             for exam in {row["exam_id"] for row in rows}}
+    return float(np.mean(list(exams.values())))

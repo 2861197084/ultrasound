@@ -1,57 +1,24 @@
-# 🎯 Point Tracking in Echocardiography 🫀
+# EchoTracker2 整周期心肌点追踪对照
 
-<p align="center">
-  <img src="assets/model_comparison.gif" alt="Side-by-side point tracking comparison across EchoTracker2, LocoTrack, and CoTracker3" width="100%">
-</p>
+本目录基于 [PTEcho](https://github.com/riponazad/ptecho) 的 [EchoTracker2（MICCAI 2026）](https://papers.miccai.org/miccai-2026/0334-Paper3869.html)。模型以局部时空特征和迭代更新追踪查询点。共同实验从官方超声预训练权重出发，用 EchoXFlow **逐帧中层点轨迹**后训练，属于强监督参照。
 
-If you find this work useful, please consider giving the repository a ⭐ — it helps others discover the project and motivates further development!
+- 共同队列使用 [echoxflow_cycle3.json](echoxflow_cycle3.json) 与[冻结协议](echoxflow_cycle3_protocol.json)。[实验报告](outputs/echoxflow_cycle3_seed0/experiment_report.md)汇总训练、验证、测试与计时。
+- 脚本默认的 `echoxflow_a4c.json` 是另一套协议。运行共同队列时须显式指定配置。名称中的 `cycle3` 指与三张 mask 方法共用的周期和时相，训练监督仍为轨迹。
 
----
-> **This repo contains the official implementations for the following papers:**
+## 环境与模型权重
 
-## 📄 Papers
-| # | Title | Venue | Links |
-|---|-------|-------|-------|
-| 1 | <h4>EchoTracker2: Enhancing Myocardial Point Tracking by Modeling Local Motion</h4> | **MICCAI 2026 (top 9%)** | <a href="#"><img src="https://img.shields.io/badge/MICCAI_2026-Paper-4b8bbe?style=flat-square&logo=springer&logoColor=white" alt="Paper"></a> <a href="#paper-1"><img src="https://img.shields.io/badge/Code-181717?style=flat-square&logo=github&logoColor=white" alt="Code"></a> <a href="#"><img src="https://img.shields.io/badge/Project-Page-2ea44f?style=flat-square" alt="Project Page"></a> |
-| 2 | <h4>Taming Modern Point Tracking for Speckle Tracking Echocardiography via Impartial Motion</h4> | **CVAMD @ ICCV 2025** | <a href="https://openaccess.thecvf.com/content/ICCV2025W/CVAMD/html/Azad_Taming_Modern_Point_Tracking_for_Speckle_Tracking_Echocardiography_via_Impartial_ICCVW_2025_paper.html"><img src="https://img.shields.io/badge/ICCV_2025-Paper-4b8bbe?style=flat-square" alt="Paper"></a> <a href="https://arxiv.org/abs/2507.10127"><img src="https://img.shields.io/badge/arXiv-2507.10127-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv"></a> <a href="#"><img src="https://img.shields.io/badge/Project-Page-2ea44f?style=flat-square" alt="Project Page"></a> |
+以下命令均在 `EchoTracker2/` 下执行。训练与演示需要 CUDA GPU、PyTorch 和系统 ffmpeg。数据准备使用独立的 Python 3.13 环境及[固定版官方扫描转换代码](https://github.com/Ahus-AIM/EchoXFlow/tree/b782e0a4e3dbaadf3c88fa572710bf4254d86143)，路径由 `scan_source` 指定。已有环境可直接使用。
 
----
-
-## 🔧 Installation
- 
-### Requirements
- 
-- Python >= 3.10 
-- A CUDA-capable GPU with CUDA >= 11.7 — **required, not optional**: every model wrapper in `models/net.py` hardcodes its device to `cuda:<id>` with no CPU fallback, so none of the demos will run on a CPU-only machine
-- PyTorch >= 2.0
-- ffmpeg (system binary — required by `mediapy` for reading/writing videos; install via your OS package manager, e.g. `apt install ffmpeg`)
- 
-### Setup
- 
-Clone the repo and create an isolated environment before installing dependencies — either conda or a plain `venv` works.
- 
 ```bash
-git clone https://github.com/riponazad/ptecho.git
-cd ptecho
-
-# Option A: conda
-conda create -n ptecho python=3.10 -y
-conda activate ptecho
-
-# Option B: venv (skip this if you created a conda env above)
-python3 -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-
-pip install -r requirements.txt
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+python3.13 -m venv .venv-data
+.venv-data/bin/python -m pip install -r requirements-data.txt
 ```
- 
----
- 
-## 🚀 Usage
 
-### Model weights
+### 模型权重
 
-Download each checkpoint and place it in the corresponding destination folder before running any demo.
+共同实验仅需首行权重。运行其他演示模型时再按需准备。移动文件时同步更新[演示路径](configs.py)或训练配置的 `checkpoint`。
 
 | Model | Checkpoint | Destination |
 |---|---|---|
@@ -62,210 +29,73 @@ Download each checkpoint and place it in the corresponding destination folder be
 | PIPs++ | [`model-0.pth`](https://drive.google.com/file/d/1WmLB7s7XCefZqvp4QBqo31uVzTh82OgS/view?usp=sharing) | `weights/pips2/` |
 | SpeckNet | [`model-0.pth`](https://drive.google.com/file/d/19QJJYJ8wKqzL_UbH4JGANn4pP1hHKSiH/view?usp=sharing) | `weights/specknet/` |
 
+## 共同整周期实验
 
-Update the paths in [configs.py](configs.py) if you store weights elsewhere.
+[echoxflow.py](echoxflow.py) 从只读的 `../data/echoxflow/raw/` 生成本项目缓存。协议 SHA-256 为 `a5224cf2341d9a46802b57dad6e23a8c89cb53b4a1425e0d5179ead591deae89`。基于软件轮廓面积与心电 QRS 核对 ED₁ 至 ED₂，按官方 0–2、3、4 折划分为 157、58、63 段 A4C 视频。
 
----
-
-### Demo 1 — Interactive tracking on a video <a name="paper-1"></a>
-
-A single-window interactive app: play an echocardiography video, pick a query frame, click tracking points, choose one or more models, and watch the results play back side by side — each with an approximate GLS (global longitudinal strain) curve. The comparison video is also saved to `outputs/output.mp4`.
+在独立 tmux 窗口中使用新目录。运行前确认配置中的 GPU UUID，换卡时给训练命令加 `--gpu-uuid`。更换种子时同步修改 `seed` 和 `out`。已有目录只有清单、缺少样本文件时，在新目录重新准备。
 
 ```bash
-# Run with the default video (data/input1.mp4)
-python demo1.py
-
-# Run with a custom video
-python demo1.py --video_path data/input2.mp4
-
-# Choose which models are checked by default when the window opens
-python demo1.py --default_models='("EchoTracker2", "PIPs++")'
+seed=0
+out="outputs/echoxflow_cycle3_seed${seed}_new"
+.venv-data/bin/python -B echoxflow.py prepare --config echoxflow_cycle3.json --output "$out" --seed "$seed"
+.venv/bin/python -B -u echoxflow.py train --config echoxflow_cycle3.json --output "$out" --seed "$seed"
+.venv/bin/python -B echoxflow.py evaluate --config "$out/config.json" --split validation --model finetuned static
 ```
 
-**Controls:**
+训练输入为 256×256、36 帧片段。单 GPU、每批一段视频，累计 4 次梯度再更新，四次细化均参与损失。共同协议训练 20 轮，以验证集整周期中层 EPE 最低选模。恢复时在原训练命令追加 `--resume "$out/checkpoints/latest.pth"`，要求配置、清单、源码一致。
 
-| Control | What it does |
-|---|---|
-| **Frame slider** | Jump to any frame — pauses playback and freezes that frame for point selection. |
-| **Pause & Select Points** | Freezes on the currently playing frame instead of using the slider. |
-| Click on the frame | Places a query point (up to 40). For a meaningful GLS curve, click points *in order* along the myocardial wall (e.g. apex → base). |
-| **Clear Points** | Removes all points on the current frame. |
-| **Models to run** | Check any subset of the 6 models to compare side by side. |
-| **Compute GLS** | On by default; uncheck to skip strain computation and get tracking-only output. |
-| **Run Tracking** | Runs the checked models on the selected points and shows the results grid. |
+| 运行目录 | 用途 |
+| --- | --- |
+| `prepared/` | 扫描转换缓存和清单 |
+| `training/history.jsonl`、`checkpoints/` | 逐轮记录、`best.pth` 和可恢复的 `latest.pth` |
+| `evaluation/<划分>/<模型>/` | 指标、`per_video.json`、`per_exam.json`、预测和独立评测记录 `execution/` |
+| `config.json`、`runtime_*.json`、`source/` | 实际命令参数、环境、权重及源码身份 |
 
-Available models: `EchoTracker2`, `LocoTrack`, `CoTracker3`, `EchoTracker`, `PIPs++`, `SpeckNet`
+## 评测
 
-> GLS here is a simple 2D approximation — percent change in the length of the polyline connecting your query points, relative to the video's first frame — not a substitute for vendor speckle-tracking GLS. It's only meaningful if points are clicked in anatomical order along the wall.
+固定配置后将验证命令改为 `--split test`。`--model` 可选 `pretrained`、`finetuned`、`static`。计时单独用 `--model finetuned --benchmark`，前三段预热后全划分三遍。从 CPU 输入计到 CPU 预测，包含设备传输，不含磁盘读取和指标统计。计时记录保存在 `benchmark.json` 和 `benchmark_execution/`。
 
-Changing the model or GLS selection after results are shown resets the window back to the playing view, ready for a new selection.
+- 主评测仅输入起始帧的中层查询点，保存 `main_tracks/main_point_indices`。空间注意力依赖查询集合，五层诊断另行推理并保存 `tracks/point_indices`。排除查询帧，缺失参考不插值，越界预测照常计分。
+- 整周期、收缩期、舒张期及未标注帧分别计算毫米 EPE 和 SDR@2/3/4（≤）。共同 256 尺度用物理误差乘 `256/视野边长`，原生像素误差乘 `256/255`。L1 δ 用 1/2/4，L2 δ 用 1/2/4/8/16，均严格小于阈值并以 0–1 表示。MTE 先对每点取时间中位数再平均。先汇总视频，再对检查等权，支持 5,000 次检查级配对重采样。
 
----
+### 三解剖点
 
-### Demo 2 — Quantitative evaluation on annotated data <a name="paper-2"></a>
-
-Loads ground-truth annotated data from `data/lv_sample.pkl` by default, runs each model, and overlays per-model metrics (points within 1/2/4 px, median trajectory error) on the output video saved to `outputs/demo2_output.mp4`.
-
-Three sample files ship with the repo — `data/lv_sample.pkl` (left ventricle), `data/rv_sample.pkl` (right ventricle), and `data/camus_sample.pkl` (CAMUS dataset).
+共同副表仅纳入 ED 到 ES 有十个真实帧的 155/58/63 段视频。把同种子公开 DINOv2 版 SemiEchoTracker 的预测文件独立复制到本运行的 `inputs/`，使用 ED 检测作为初值。例示验证命令如下。
 
 ```bash
-# Run with all models on the default sample (LV)
-python demo2.py
-
-# Run with specific models only
-python demo2.py --model_names='("EchoTracker2", "EchoTracker")'
-
-# Run on a different annotated pickle file
-python demo2.py --data_path data/rv_sample.pkl
-
-# Choose a specific query frame (default: 72% into the sequence)
-python demo2.py --q_frame 20
+.venv/bin/python -B echoxflow.py evaluate --config "$out/config.json" --split validation --model finetuned \
+  --landmark-initialization "$out/inputs/semiecho_val_predictions.npz"
 ```
 
-`data_path` must point to a pickle file whose `frames`, `trajs`, and `visibility` entries follow the same layout as the shipped sample files (each with a leading batch dimension) — see `demo2.py` for the exact tensor shapes it expects. Note this differs from the `Dataset` format used for training, below. The corner label on the output video defaults to a name derived from `data_path` (e.g. `lv_sample.pkl` → "LV"); override it with `--overlay_label`.
+按病例、帧号和时间戳核对，只读取 `pred[:,0]` 及坐标转换用于初始化。全部帧、端点和中间帧的 MRE、SDR 与共同尺度指标见 `common_detector_landmarks/`。计时只含追踪器。
 
----
+### Synthetic CAMUS
 
-## 🏋️ Training / Fine-tuning
-
-> **Note:** The echocardiography datasets used in our papers are not publicly available due to patient privacy restrictions. However, you are welcome to train or fine-tune any model on your own annotated data by following the instructions below.
-
-### Data format
-
-Your PyTorch `Dataset` must return three tensors per sample:
-
-| Tensor | Shape | Description |
-|--------|-------|-------------|
-| `frames` | `[T, H, W, C]` | Video frames, uint8 or float, values in `[0, 255]` |
-| `trajs` | `[T, N, 2]` | Point trajectories, `(x, y)` normalized to `[0.0, 1.0]` |
-| `visibs` | `[T, N]` | Visibility mask — `1` if the point is visible, `0` otherwise |
-
-where `T` = number of frames, `N` = number of tracked points.
-
-### Example: training EchoTracker2 from scratch
-
-```python
-from torch.utils.data import DataLoader
-from models.net import ECHOTRACKER2
-
-# ------------------------------------------------------------------
-# 1. Build your dataset — must return (frames, trajs, visibs)
-# ------------------------------------------------------------------
-class MyEchoDataset(torch.utils.data.Dataset):
-    def __init__(self, root, split):
-        ...  # load your file list
-
-    def __getitem__(self, idx):
-        frames  = ...  # torch.Tensor [T, H, W, C], float, [0, 255]
-        trajs   = ...  # torch.Tensor [T, N, 2],    float, [0.0, 1.0]
-        visibs  = ...  # torch.Tensor [T, N],        float, {0, 1}
-        return frames, trajs, visibs
-
-train_set = MyEchoDataset(root="data/custom", split="train")
-val_set   = MyEchoDataset(root="data/custom", split="val")
-
-dataloaders  = {
-    "train": DataLoader(train_set, batch_size=1, shuffle=True,  num_workers=4),
-    "val":   DataLoader(val_set,   batch_size=1, shuffle=False, num_workers=4),
-}
-dataset_size = {"train": len(train_set), "val": len(val_set)}
-
-# ------------------------------------------------------------------
-# 2. Instantiate and train
-# ------------------------------------------------------------------
-model = ECHOTRACKER2(device_ids=[0], sp_attn=True,
-                    resnet_temp_module=True, patch_size=9)
-
-model.train(
-    dataloaders=dataloaders,
-    dataset_size=dataset_size,
-    log_dir="outputs/logs/echotracker2",
-    ckpt_path="weights/echotracker2_custom",
-    epochs=50,
-    accumulation_steps=4,
-    q_frame=0,   # 0 = track forward from first frame
-                 # -1 = use 75% frame, -2 = random frame each batch
-)
-```
-
-本地 EchoTracker2 训练入口使用单 GPU、单视频 micro-batch，避免发布实现把不同视频混入时间和点邻域；通过 `accumulation_steps` 调整有效批量。四次细化结果共同参与损失。检查点保存为 `ckpt_path/best.pth`、`ckpt_path/latest.pth`，原生训练和验证指标保存到 `log_dir/history.jsonl`。最佳模型按验证集 L1 `<δavg(1,2,4)` 选择，平局取 MTE 更低者。
-
-### Fine-tuning from pretrained weights
-
-设置发布模型的结构参数，并在训练前调用 `load(..., eval=False)`。加载仅允许已核实的四个发布权重额外投影键，其余键和尺寸严格匹配：
-
-```python
-model = ECHOTRACKER2(device_ids=[0], ft_model=True, sp_attn=True,
-                    resnet_temp_module=True, patch_size=9)
-model.load(path="weights/echotracker2/model-0.pth", eval=False)
-
-model.train(
-    dataloaders=dataloaders,
-    dataset_size=dataset_size,
-    log_dir="outputs/logs/echotracker2_ft",
-    ckpt_path="weights/echotracker2_ft",
-    epochs=20,
-    accumulation_steps=4,
-    lr=5e-5,
-)
-```
-
-## EchoXFlow A4C 后训练
-
-本轮实验的数据处理、划分、论文评估口径和完整结果见 [实验结果讲解报告](outputs/echoxflow_a4c/RESULTS_zh.md)。
-
-工作目录：`/root/ultrasound/EchoTracker2`。配置入口为 `echoxflow_a4c.json`，物理 GPU 1 通过 UUID 绑定，进程内映射为 `cuda:0`。训练和评测使用本目录 `.venv` 的 Python 3.11 / PyTorch 2.5.1。
-
-数据准备使用本项目的 Python 3.13 环境 `.venv-data/`。官方扫描转换源码固定为 `b782e0a4e3dbaadf3c88fa572710bf4254d86143`，保存在 `vendor/echoxflow-b782e0a4e3dbaadf3c88fa572710bf4254d86143/`，含原始许可证；源码缺失时从[该固定版本](https://github.com/Ahus-AIM/EchoXFlow/tree/b782e0a4e3dbaadf3c88fa572710bf4254d86143)恢复到此目录。数据环境可在本项目目录重建：
+[evaluate_synthetic.py](evaluate_synthetic.py) 核对原始 MAT 大小及 SHA-256，默认加载上述 `checkpoints/best.pth`。冻结权重后，在未参与本项目训练和选模的 98 对仿真上分别评测。
 
 ```bash
-python3.13 -m venv .venv-data
-.venv-data/bin/python -m pip install -r requirements-data.txt
+.venv/bin/python -B -u evaluate_synthetic.py --config "$out/config.json" --variant clean
+.venv/bin/python -B -u evaluate_synthetic.py --config "$out/config.json" --variant artifact
 ```
+
+按 x/z 米制网格采样到方形视野，原矩形外补零区不计有效参考，非有限值用同帧最近有限像素填补。五层各 36 点，中层索引为 72–107，单独推理。序列时间归一化，分为 `whole`、`systole`、`post_es`，不把末帧当成 ED₂。结果分别在 `evaluation/synthetic_clean/` 和 `evaluation/synthetic_artifact/`。重复评测用 `--output` 指定新目录，可用 `--checkpoint` 指定同一训练配置的权重。
+
+## 上游演示与自定义数据
+
+[交互演示](demo1.py)须提供本地视频和图形界面，选择一帧并沿心肌壁依次点击最多 40 个点。GLS 曲线只近似表示折线长度相对首帧的百分比变化。[样例评测](demo2.py)可用 `data/` 内的 `lv_sample.pkl`、`rv_sample.pkl` 或 `camus_sample.pkl`，默认查询时刻约为序列的 72%。[原始对照动图](assets/model_comparison.gif)与[上游说明](https://github.com/riponazad/ptecho#readme)提供演示细节。
 
 ```bash
-# 从共享原始库核验、扫描转换并准备 A4C 缓存。
-.venv-data/bin/python -B echoxflow.py prepare
-
-# 原始权重和静止点基线。
-.venv/bin/python -B echoxflow.py evaluate --model pretrained static
-
-# 单种子 20 轮后训练；验证集选择最佳权重。
-.venv/bin/python -B echoxflow.py train
-
-# 在固定测试集评测最佳后训练权重。
-.venv/bin/python -B echoxflow.py evaluate --model finetuned
-
-# 从最近完成的一轮继续，配置和源码必须一致。
-.venv/bin/python -B echoxflow.py train --resume outputs/echoxflow_a4c/checkpoints/latest.pth
+.venv/bin/python demo1.py --video_path /path/to/video.mp4
+.venv/bin/python demo2.py --data_path data/lv_sample.pkl --model_names='("EchoTracker2",)'
 ```
 
-数据固定为 `Ahus-AIM/EchoXFlow@d907c536cae16750b9e46f269a27befd4979ebdd`，从 `../data/echoxflow/raw` 读取。按官方关联和视频内容哈希去重，重复标注按标注记录 ID、视频记录 ID 排序选择。291 段明确配对的 A4C 按官方 0–2/3/4 折分为 163/64/64 段训练、验证、测试视频；77 条未解析的多平面链接排除，历史 ED/ES 筛选不参与本实验。
+交互演示的 `--default_models` 和样例的 `--model_names` 都可选多个已安装模型。样例 pickle 包含带批次维度的 `frames`、`trajs`、`visibility`。自定义训练的 Dataset 每条返回 `frames[T,H,W,C]`（0–255）、归一化的 `trajs[T,N,2]`（x、y）和有效性 `visibs[T,N]`。在[模型接口](models/net.py)中微调使用 `load(path=..., eval=False)`。不指定共同协议的通用训练入口按 L1 δ 平均值选模，平局时取 MTE 更低者。
 
-图像与米制轮廓使用同一正方形物理视野，转换至 256×256，像素中心范围为 0–255。轮廓取中层 `2::5` 并保留沿壁顺序。时间匹配容差为半个视频帧间隔加 1 微秒，冲突取误差最小者；未匹配帧、非有限坐标和扇区外参考点由掩码排除，不插值补标签。准备缓存保存源数组哈希、几何和帧关联，配置不匹配须重新准备。
+## 引用与许可
 
-训练使用随机连续片段 `min(36,T)`、最多40个有效查询点、随机查询帧、各0.5概率的水平翻转和时间反转。全参数 FP32、micro-batch=1、累积4次梯度、种子20261013；AdamW 峰值学习率 `5e-5`、weight decay `1e-6`、OneCycleLR 按实际优化器更新次数调度，四次 masked L1 损失权重为 `0.8^(3-i)/4`。每轮验证，以 L1 三阈值均值最高者保存最佳权重，平局时取 L1 MTE 更低者；测试集不参与选择。本轮不包含论文的 impartial motion 增强。
+原项目请求引用以下两篇论文。额外使用其他模型时也请引用对应原作。
 
-论文中的 iTSM 对应 `ResNet_echo2/ExtraConvs_echo2`；9×9 三尺度 4D 相关对应 `joint_refine/CMDTop`；`KNPTransformer` 在发布代码中按点索引邻域进行空间注意力，并非显式几何 kNN。模型可通过 `return_iterations=True` 返回 `iterations[4,B,N,T,2]`，默认最终 `tracks[B,N,T,2]` 接口保持兼容。
-
-评测从首个匹配帧的有效中层点查询，追踪整个标注覆盖区间，排除查询帧和无效参考位置。主指标使用 L1 距离、严格小于1/2/4像素的百分比及其均值；MTE 为每点时间误差中位数的点均值，再对视频等权平均。辅助 L2 指标明确区分三阈值和五阈值均值。指标均描述与软件参考轨迹的一致性，不提供独立组织点真值或临床 GLS 精度证明。
-
-派生数据、指标、测试预测和检查点集中在 `outputs/echoxflow_a4c/`：
-
-- `prepared/manifest.json` 和 `prepared/sequences/`：数据来源、固定划分、像素轨迹和有效掩码。
-- `config.json`、`runtime_*.json`、`source/`、`commands.log`：实际配置、代码与权重哈希、源码、环境和命令。
-- `training/history.jsonl`、`checkpoints/best.pth`、`checkpoints/latest.pth`：每轮指标及模型、优化器、调度器和随机状态。
-- `evaluation/test/{pretrained,finetuned,static}/`：原生指标、逐视频 CSV 和预测坐标。
-- `evaluation/test/paired_bootstrap.json`：配对差值、按检查分组的置信区间、改善与退化视频数及统计输入哈希。
-
-已知风险的回归检查：`.venv/bin/python -B -m unittest discover -s tests -v`。配对统计按检查 ID 分组，对相同测试视频的后训练与原始权重指标之差进行2000次 bootstrap 重采样，使用种子20261013及百分位95%置信区间；每次抽取检查后纳入其全部视频，继续按视频等权计算。统计在实验分析时直接计算，不另设固定报告生成入口。
-
----
- 
-## 📝 Citation
- 
-If you find our work useful, please consider citing **both** of the papers this repo implements:
- 
 ```bibtex
 @article{azad2026echotracker2,
   title={EchoTracker2: Enhancing Myocardial Point Tracking by Modeling Local Motion},
@@ -273,7 +103,7 @@ If you find our work useful, please consider citing **both** of the papers this 
   journal={arXiv preprint arXiv:2605.12140},
   year={2026}
 }
- 
+
 @InProceedings{Azad_2025_ICCV,
     author    = {Azad, Md Abulkalam and Nyberg, John and Dalen, Havard and Grenne, Bj{\o}rnar and Lovstakken, Lasse and {\O}stvik, Andreas},
     title     = {Taming Modern Point Tracking for Speckle Tracking Echocardiography via Impartial Motion},
@@ -281,12 +111,8 @@ If you find our work useful, please consider citing **both** of the papers this 
     month     = {October},
     year      = {2025},
     pages     = {1115-1124}
-} 
+}
 ```
-
-### Citing individual models
-
-This repo also bundles several point-tracking models as baselines. If your work specifically uses one of them, please **additionally** cite its original paper:
 
 | Model | Original paper |
 |---|---|
@@ -295,10 +121,8 @@ This repo also bundles several point-tracking models as baselines. If your work 
 | `LocoTrack` | Cho et al., *Local All-Pair Correspondence for Point Tracking*, ECCV 2024 — [repo](https://github.com/cvlab-kaist/locotrack) |
 | `CoTracker3` | Karaev et al., *CoTracker3: Simpler and Better Point Tracking by Pseudo-Labelling Real Videos*, ICCV 2025 — [repo](https://github.com/facebookresearch/co-tracker) |
 | `PIPs++` | Zheng et al., *PointOdyssey: A Large-Scale Synthetic Dataset for Long-Term Point Tracking*, ICCV 2023 — [repo](https://github.com/aharley/pips2) |
- 
----
- 
-## 📜 License
+
+### 上游许可声明
 
 This project uses a multi-license structure due to third-party code inclusion.
 
@@ -309,7 +133,7 @@ This project uses a multi-license structure due to third-party code inclusion.
 | LocoTrack integration code (`models/locotrack.py`) — [source](https://github.com/cvlab-kaist/locotrack) | Apache License 2.0 |
 | PIPs++ integration code (`models/pips2.py`) — [source](https://github.com/aharley/pips2) | MIT License |
 
-This project's original code and model weights are free to use for **noncommercial purposes only** (e.g., academic research, education, personal projects), with attribution. This covers all checkpoints released from this repository, including the fine-tuned LocoTrack, CoTracker3 and PIPs++ checkpoints produced by this project — see [Model weights](#model-weights). **Commercial use is not permitted under this license.** If you wish to use this project's code or weights for commercial purposes, you must obtain a separate commercial license agreement. Commercial licensing is handled by NTNU Technology Transfer AS (NTNU TTO) — you can reach out to them directly, or contact md.a.azad@ntnu.no or andreas.ostvik@ntnu.no, who will coordinate with NTNU TTO.
+This project's original code and model weights are free to use for **noncommercial purposes only** (e.g., academic research, education, personal projects), with attribution. This covers all checkpoints released from this repository, including the fine-tuned LocoTrack, CoTracker3 and PIPs++ checkpoints produced by this project — see [模型权重](#模型权重). **Commercial use is not permitted under this license.** If you wish to use this project's code or weights for commercial purposes, you must obtain a separate commercial license agreement. Commercial licensing is handled by NTNU Technology Transfer AS (NTNU TTO) — you can reach out to them directly, or contact md.a.azad@ntnu.no or andreas.ostvik@ntnu.no, who will coordinate with NTNU TTO.
 
 If you use other, third-party pretrained models alongside this project (e.g., a base LocoTrack, CoTracker3 or PIPs++ checkpoint from its original source), check that model's own license terms separately — they are not covered by this project's license.
 

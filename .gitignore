@@ -17,12 +17,33 @@
 /EchoTracker2/vendor/
 /SemiEchoTracker/weights/
 /SemiEchoTracker/results/
+/SemiEchoTracker/data/
 /SemiEchoTracker/vendor/
 /m2p/vendor/
 /m2p/runs/
 /m2p/assets/*
 !/m2p/assets/tapvid_evaluation_datasets.py
 !/m2p/assets/TAPNET_LICENSE
+
+# PIPs++ 独立上游仓库的演示和其他数据集入口，心超使用的文件在主仓库单独跟踪
+/PIPsPlusPlus/datasets/
+/PIPsPlusPlus/demo.py
+/PIPsPlusPlus/export_mp4_dataset.py
+/PIPsPlusPlus/finetune_highres.py
+/PIPsPlusPlus/just_vis_2d.py
+/PIPsPlusPlus/just_vis_3d.py
+/PIPsPlusPlus/requirements.txt
+/PIPsPlusPlus/saverloader.py
+/PIPsPlusPlus/test_on_cro.py
+/PIPsPlusPlus/test_on_pod.py
+/PIPsPlusPlus/test_on_tap.py
+/PIPsPlusPlus/train.py
+/PIPsPlusPlus/utils/bremm.png
+/PIPsPlusPlus/utils/geom.py
+/PIPsPlusPlus/utils/improc.py
+/PIPsPlusPlus/utils/vox.py
+
+# 模型检查点
 *.pth
 *.pt
 *.ckpt

@@ -14,6 +14,41 @@ from m2p_lab.echoxflow import (EchoXFlowPairs, align_timestamps, physical_to_pix
 from m2p_lab.evaluation import echo_point_metrics, reference_queries, compare_echoxflow, aggregate_echo_records
 
 
+def test_validation_evaluation_never_opens_test_cache(tmp_path, monkeypatch):
+    from m2p_lab import evaluation
+    monkeypatch.setattr(runtime, "RUN", tmp_path)
+    monkeypatch.setattr(evaluation, "evaluation_fingerprint", lambda model, raw: {})
+    monkeypatch.setattr(evaluation, "guard_disk", lambda cfg: None)
+    arrays = dict(frames=np.zeros((3, 3, 3), np.uint8),
+                  reference_points_m=np.full((3, 1, 2), .02, np.float32),
+                  reference_valid=np.ones((3, 1), bool), timestamps=np.arange(3))
+    opened = []
+
+    def open_group(path, mode):
+        opened.append(path)
+        assert path == str(tmp_path / "validation.zarr")
+        return arrays
+
+    monkeypatch.setattr(zarr, "open_group", open_group)
+
+    class Model:
+        config = dict(eval_size=3, cycle_protocol="common_cycle")
+
+        def track(self, video, queries, **kwargs):
+            return queries[None, :, 1:].expand(3, -1, -1).clone(), torch.ones((3, 1))
+
+    common = dict(exam_id="exam", view="4ch", grid=dict(origin_m=[0., 0.], side_m=.256),
+                  wall_layers=[2], es_index=1, mask_frame_indices=[0, 1, 2], first_video_frame=0, frames=3)
+    manifest = dict(fingerprint="data", reference_kind="software", records=[
+        dict(**common, id=split, split=split, cache=split + ".zarr") for split in ("test", "validation")])
+    result = evaluation.evaluate_echoxflow(Model(), manifest, "best", split="validation")
+    assert result["split"] == "validation"
+    assert [row["id"] for row in result["sequences"]] == ["validation"]
+    assert len(opened) == 1
+    assert (tmp_path / "evaluation/validation/best/summary.json").is_file()
+    assert not (tmp_path / "evaluation/best").exists()
+
+
 def test_alignment_deduplicates_nearest_and_never_extrapolates():
     ci, fi, details = align_timestamps([.02, .08, .10, .32], [0., .1, .2])
     assert ci == [0, 2] and fi == [0, 1]
@@ -111,3 +146,85 @@ def test_comparison_weights_exams_equally_and_bootstraps_paired_changes():
                     sequences=sequences, data_fingerprint="same", reference_kind="test")
     result = compare_echoxflow(package(before, rows), package(after, after_rows), dict(seed=1, bootstrap_samples=200))
     assert result["paired_changes"]["epe_mm"]["ci95"] == [1., 1.]
+
+
+def test_cycle_metrics_use_physical_units_both_norms_and_temporal_median():
+    from m2p_lab.evaluation import cycle_point_metrics
+    ref = np.zeros((3,2,2),np.float64)
+    pred = ref.copy()
+    pred[0] = 99
+    pred[1:,0] = [.003,.004]
+    pred[1:,1] = [0,.002]
+    result = cycle_point_metrics(pred,ref,np.ones((3,2),bool),[2,2],1,[0,1,2],.256)
+    assert result["epe_mm"] == pytest.approx(3.5)
+    assert result["l1_mte"] == pytest.approx(4.5)
+    assert result["l2_mte"] == pytest.approx(3.5)
+    assert result["l1_delta_2"] == result["l2_delta_2"] == 0
+    assert result["l1_delta_4"] == result["l2_delta_4"] == .5
+    assert result["l2_delta_8"] == result["l2_delta_16"] == 1
+    pred = np.zeros((4,2,2));ref = pred.copy()
+    pred[1:,0,0] = [.001,.002,1.]
+    pred[1:,1,0] = [.004,.005,.006]
+    result = cycle_point_metrics(pred,ref,np.ones((4,2),bool),[2,2],1,[0,1,3],.256)
+    assert result["l2_mte"] == pytest.approx(3.5)
+    assert result["epe_mm"] > 100  # valid off-image predictions remain in error
+
+
+def test_cycle_pair_reader_only_has_three_fixed_masks(tmp_path,monkeypatch):
+    cfg = runtime.load_config(runtime.ROOT / "configs/m2p_echoxflow_cycle3.json")
+    group = zarr.open_group(str(tmp_path/"video.zarr"),mode="w")
+    group.create_dataset("frames",data=np.broadcast_to(np.arange(5,dtype=np.uint8)[:,None,None],(5,8,8)))
+    masks = np.zeros((3,8,8),np.uint8)
+    for slot,frame in enumerate([0,2,4]):
+        masks[slot,frame,0] = 1
+    group.create_dataset("masks",data=masks)
+    def inspect_pair(a,b,ma,mb,*args,**kwargs):
+        values = [a.getpixel((0,0))[0],b.getpixel((0,0))[0]]
+        assert all(v in [0,2,4] for v in values) and values[0] != values[1]
+        assert ma[values[0],0] and mb[values[1],0]
+        return dict(indices=values)
+    monkeypatch.setattr(echoxflow,"prepare_pair",inspect_pair)
+    ds = EchoXFlowPairs([dict(id="cycle",cache="video.zarr",train_indices=[0,2,4],mask_frame_indices=[0,2,4])],cfg,run_dir=tmp_path)
+    for index in range(12):
+        ds[index]
+
+
+def test_all_mask_pairs_and_five_evaluation_positions_are_independent(tmp_path, monkeypatch):
+    cfg = runtime.load_config(runtime.ROOT / "configs/m2p_echoxflow_cycle3_shared_masks.json")
+    cfg["cycle_mask_policy"] = "all_available"
+    group = zarr.open_group(str(tmp_path / "video.zarr"), mode="w")
+    group.create_dataset("frames", data=np.broadcast_to(np.arange(7, dtype=np.uint8)[:, None, None], (7, 8, 8)))
+    masks = np.zeros((7, 8, 8), np.uint8)
+    for i in range(7):
+        masks[i, i, 0] = 1
+    group.create_dataset("masks", data=masks)
+    seen = set()
+    def inspect(a, b, ma, mb, *args, **kwargs):
+        ia, ib = a.getpixel((0, 0))[0], b.getpixel((0, 0))[0]
+        assert ia != ib and ma[ia, 0] and mb[ib, 0]
+        seen.update((ia, ib))
+        return {}
+    monkeypatch.setattr(echoxflow, "prepare_pair", inspect)
+    record = dict(id="all", cache="video.zarr", train_indices=list(range(7)),
+                  mask_frame_indices=list(range(7)), comparison_frame_indices=[0, 1, 3, 4, 6])
+    dataset = EchoXFlowPairs([record], cfg, run_dir=tmp_path)
+    for index in range(40):
+        assert np.array_equal(dataset[index]["pair_frame_indices"], dataset[index]["pair_frame_indices"])
+    assert seen == set(range(7))  # No reference arrays exist in this training cache.
+    phase = dict(video_indices=[0, 3, 6], contour_indices=[0, 3, 6])
+    assert echoxflow.cycle_comparison_frames(range(7), range(7), phase, np.arange(7) * .1) == [0, 1, 3, 4, 6]
+
+
+def test_common_five_position_metrics_and_displacement_quartile():
+    from m2p_lab.evaluation import cycle_point_metrics
+    ref = np.zeros((7, 5, 2))
+    ref[:, :, 0] = np.arange(7)[:, None] * .001
+    pred = ref.copy()
+    pred[:, :, 1] += .001
+    pred[5, :, 1], pred[6, :, 1] = .003, .005
+    result = cycle_point_metrics(pred, ref, np.ones((7, 5), bool), np.arange(5), 3,
+                                [0, 1, 3, 4, 6], .1, include_displacement=True)
+    assert result["strata"]["unlabelled/internal"]["evaluated_positions"] == 6
+    assert result["strata"]["unlabelled/internal"]["epe_mm"] == pytest.approx(2)
+    assert result["strata"]["displacement_q4/midwall"]["epe_mm"] == pytest.approx(4)
+    assert result["displacement_thresholds_mm"] == pytest.approx([2.25, 3.5, 4.75])

@@ -65,6 +65,22 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(exact["l1_davg_1_2_4"], 100)
         self.assertEqual(exact["l1_mte"], 0)
 
+    def test_cycle_metrics_common_physical_scale_and_both_norms(self):
+        from utils.evaluate import cycle_point_metrics
+        ref = np.zeros((3,2,2),np.float64)
+        pred = ref.copy()
+        pred[0] = 99
+        pred[1:,0] = [.003,.004]
+        pred[1:,1] = [0,.002]
+        result = cycle_point_metrics(pred,ref,np.ones((3,2),bool),[2,2],1,[0,1,2],.256)
+        self.assertAlmostEqual(result["epe_mm"],3.5)
+        self.assertAlmostEqual(result["l1_mte"],4.5)
+        self.assertEqual(result["l1_delta_2"],0)
+        self.assertEqual(result["l2_delta_2"],0)
+        self.assertEqual(result["l1_delta_4"],.5)
+        self.assertEqual(result["l2_delta_4"],.5)
+        self.assertEqual(result["l2_delta_8"],1)
+
     def test_augmentation_keeps_frames_coordinates_and_masks_aligned(self):
         with tempfile.TemporaryDirectory() as folder:
             frames = np.zeros((3, 256, 256), dtype=np.uint8)
@@ -101,6 +117,20 @@ class ProtocolTests(unittest.TestCase):
         original = points.clone()
         w.infer(video, points)
         torch.testing.assert_close(points, original)
+
+    def test_cycle_selects_physical_epe_with_native_loss_unchanged(self):
+        model = torch.nn.Linear(1,1,bias=False)
+        w=wrapper(model)
+        w.supervised_loss=types.MethodType(lambda self,frames,*args:self.model.weight.square().sum(),w)
+        data=torch.ones((2,1))
+        loader=DataLoader(TensorDataset(data,data,data),batch_size=1,generator=torch.Generator().manual_seed(0))
+        values=iter([dict(epe_mm=3.,l1_davg_1_2_4=.9,l1_mte=1.),dict(epe_mm=2.,l1_davg_1_2_4=.1,l1_mte=4.)])
+        with tempfile.TemporaryDirectory() as folder:
+            w.train({'train':loader},dataset_size={'train':2},log_dir=folder+'/log',ckpt_path=folder+'/ckpt',epochs=2,
+                    validation_fn=lambda:next(values),metadata={'model_selection':'validation_middle_wall_epe_mm'})
+            checkpoint=load_echo_checkpoint(folder+'/ckpt/best.pth',w.model)
+            self.assertEqual(checkpoint['epoch'],2)
+            self.assertEqual(checkpoint['best_score'],[-2.,0.])
 
     def test_accumulation_tail_scheduler_and_epoch_resume(self):
         def build():

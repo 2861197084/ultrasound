@@ -146,6 +146,9 @@ class ECHOTRACKER2():
                               total_updates=scheduler.total_steps)), flush=True)
         for epoch in range(start_epoch, epochs):
             started = time.perf_counter()
+            frame_access = 0
+            if str(self.device).startswith('cuda'):
+                torch.cuda.reset_peak_memory_stats()
             if hasattr(loader.dataset, 'set_epoch'):
                 loader.dataset.set_epoch(epoch)
             self.model.train()
@@ -155,6 +158,7 @@ class ECHOTRACKER2():
             for batch, (rgbs, reference, valid) in enumerate(loader):
                 group_start = batch - batch % accumulation_steps
                 group_size = min(accumulation_steps, len(loader) - group_start)
+                frame_access += int(rgbs.shape[0]*rgbs.shape[1])
                 loss = self.supervised_loss(rgbs, reference, valid, q_frame, max_points, gamma)
                 if not torch.isfinite(loss):
                     raise FloatingPointError(f"Nonfinite loss at epoch {epoch + 1}, batch {batch}")
@@ -171,6 +175,8 @@ class ECHOTRACKER2():
                     print(json.dumps(dict(event='train_progress', epoch=epoch + 1, batch=batch + 1,
                                           batches=len(loader), global_step=global_step,
                                           loss=sum(losses) / len(losses))), flush=True)
+            training_seconds = time.perf_counter()-started
+            training_peak_gib = torch.cuda.max_memory_allocated()/2**30 if str(self.device).startswith('cuda') else 0.
             self.model.eval()
             if validation_fn is not None:
                 metrics = validation_fn()
@@ -188,7 +194,8 @@ class ECHOTRACKER2():
                     rows.append(evaluate.compute_reference_metrics(reference[0].numpy() * scale,
                                 prediction * scale, valid[0].numpy()))
                 metrics = {k: sum(r[k] for r in rows) / len(rows) for k in rows[0]}
-            score = (metrics['l1_davg_1_2_4'], -metrics['l1_mte'])
+            score = ((-metrics['epe_mm'],0.) if metadata.get('model_selection') == 'validation_middle_wall_epe_mm'
+                     else (metrics['l1_davg_1_2_4'], -metrics['l1_mte']))
             improved = score > best_score
             if improved:
                 best_score = score
@@ -198,7 +205,11 @@ class ECHOTRACKER2():
                 saverloader.save_echo_checkpoint(checkpoint_dir / 'best.pth', self.model, optimizer, scheduler, **payload)
             saverloader.save_echo_checkpoint(checkpoint_dir / 'latest.pth', self.model, optimizer, scheduler, **payload)
             row = dict(epoch=epoch + 1, global_step=global_step, train_loss=sum(losses) / len(losses),
-                       validation=metrics, selected_best=improved, elapsed_seconds=time.perf_counter() - started)
+                       validation=metrics, selected_best=improved, elapsed_seconds=time.perf_counter() - started,
+                       training_seconds=training_seconds, training_image_access=frame_access,
+                       training_peak_allocated_gib=training_peak_gib,
+                       total_parameters=sum(p.numel() for p in self.model.parameters()),
+                       trainable_parameters=sum(p.numel() for p in self.model.parameters() if p.requires_grad))
             with (log_dir / 'history.jsonl').open('a', encoding='utf-8') as f:
                 f.write(json.dumps(row, allow_nan=False) + '\n')
             print(json.dumps(dict(event='epoch_complete', **row), allow_nan=False), flush=True)

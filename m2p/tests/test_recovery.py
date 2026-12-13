@@ -37,6 +37,7 @@ def test_best_recovery_preserves_original_logs_and_checkpoint(tmp_path, monkeypa
                     provenance={"test": True}, validation={"total": 1.0}), tmp_path / "best.pt")
     checkpoint = (tmp_path / "best.pt").read_bytes()
     monkeypatch.setattr(recovery, "event", lambda *a, **k: None)
+    monkeypatch.setattr(recovery, "guard_disk", lambda *a: None)
     _, result = recovery.prepare_best_resume(tmp_path, cfg, 8)
     assert (Path(result["archive"]) / "training.csv").read_bytes() == original
     assert (tmp_path / "best.pt").read_bytes() == checkpoint
@@ -86,3 +87,111 @@ def test_recovery_uses_correct_data_cursor_lr_and_keeps_better_checkpoint(tmp_pa
     assert result['actual_compute_updates'] == 18-start
     assert not result['exact_uninterrupted_run']
     assert checkpoint.read_bytes() == b'prior best must stay unchanged'
+
+
+def test_cycle_checkpoint_selection_uses_isolated_point_validation(tmp_path,monkeypatch):
+    cfg=dict(learning_rate=.01,weight_decay=0,decay_step=5,decay_factor=.1,
+             effective_batch=2,micro_batch=2,loader_workers=0,log_every=1)
+    model,teacher=TinyModel(),TinyModel()
+    weak=iter([1.,2.]);point=iter([3.,2.]);saved=[]
+    def step(model,teacher,optimizer,batch,micro):
+        optimizer.zero_grad();model.layer.b.square().sum().backward();optimizer.step()
+        return dict(total=1.),micro
+    monkeypatch.setattr(runtime,'RUN',tmp_path)
+    monkeypatch.setattr(training,'accumulated_step',step)
+    monkeypatch.setattr(training,'validate',lambda *a:{'total':next(weak)})
+    monkeypatch.setattr(training,'guard_disk',lambda *a:None)
+    monkeypatch.setattr(training,'event',lambda *a,**k:None)
+    monkeypatch.setattr(training,'status',lambda *a,**k:None)
+    monkeypatch.setattr(training,'save_best',lambda model,path,cfg,step,metrics,provenance:saved.append((step,dict(metrics))))
+    result=training.train(model,teacher,IndexedPairs(),IndexedPairs(),cfg,'echoxflow',2,1,{},point_validation=lambda:next(point))
+    assert [step for step,_ in saved]==[1,2]
+    assert saved[-1][1]=={'total':2.,'point_epe_mm':2.}
+    assert result['selection_metric']=='point_epe_mm' and result['best_validation']==2.
+
+
+def test_plateau_requires_minimum_training_decay_and_post_decay_budget():
+    cfg = dict(decay_step=110000, early_stopping=dict(min_delta_mm=.005, patience=8,
+               min_steps=10000, min_steps_after_decay=5000))
+    control = training.PlateauStopping(cfg)
+    for step in range(500, 14000, 500):
+        assert control.observe(step, 2.) is None
+    assert control.observe(14000, 2.) == "reduce_lr"
+    assert control.state["bad_validations"] == 0
+    for step in range(14500, 19000, 500):
+        assert control.observe(step, 2.) is None
+    assert control.observe(19000, 2.) == "early_stopping"
+    fresh = training.PlateauStopping(cfg)
+    assert fresh.observe(109500, 2.) is None
+    assert fresh.observe(110000, 1.) == "reduce_lr"  # forced latest decay even while improving
+    improved = training.PlateauStopping(cfg)
+    assert improved.observe(500, 2.) is None
+    assert improved.observe(1000, 1.995) is None
+    assert improved.state["bad_validations"] == 0
+
+
+def test_full_resume_replays_samples_rng_optimizer_and_best(tmp_path, monkeypatch):
+    import random
+    import numpy as np
+    cfg = dict(seed=7, learning_rate=.01, weight_decay=0, decay_step=100, decay_factor=.1,
+               effective_batch=2, micro_batch=2, loader_workers=0, log_every=1,
+               early_stopping=dict(min_delta_mm=.005, patience=8, min_steps=100, min_steps_after_decay=20))
+    class Model(TinyModel):
+        def adapter_state(self):
+            return {k: v.detach().cpu().clone() for k, v in self.named_parameters()}
+        def load_adapter(self, state):
+            self.load_state_dict(state)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(runtime, "guard_disk", lambda *a: None)
+    monkeypatch.setattr(recovery, "guard_disk", lambda *a: None)
+    monkeypatch.setattr(training, "guard_disk", lambda *a: None)
+    monkeypatch.setattr(training, "validate", lambda *a: {"total": 1.})
+    interrupted, samples = [False], []
+    def update(model, teacher, optimizer, batch, micro):
+        indices = batch["image0"][:, 0].tolist()
+        if interrupted[0] and indices[0] == 8:
+            raise RuntimeError("simulated interruption")
+        samples.extend(indices)
+        optimizer.zero_grad()
+        noise = torch.rand(()) + np.random.rand() + random.random()
+        ((model.layer.b - noise)**2).sum().backward()
+        optimizer.step()
+        return dict(total=float(noise), valid_lsc_groups=1.), micro
+    monkeypatch.setattr(training, "accumulated_step", update)
+    def run(path, resumed=None, info=None):
+        monkeypatch.setattr(runtime, "RUN", path)
+        runtime.seed_everything(7)
+        model, teacher = Model(), Model()
+        result = training.train(model, teacher, IndexedPairs(), IndexedPairs(), cfg, "natural", 8, 2, {},
+                                point_validation=lambda: float(model.layer.b.detach().square().sum()),
+                                recovery=info, resume_state=resumed)
+        return model, result
+    expected, _ = run(tmp_path / "continuous")
+    expected_samples = samples.copy()
+    samples.clear(); interrupted[0] = True
+    with pytest.raises(RuntimeError, match="simulated"):
+        run(tmp_path / "resumed")
+    saved, info = recovery.prepare_last_resume(tmp_path / "resumed/natural", cfg, 8)
+    assert saved["step"] == 4 and info["exact_resume"]
+    interrupted[0] = False
+    actual, result = run(tmp_path / "resumed", saved, info)
+    assert samples == expected_samples
+    assert torch.equal(actual.layer.b, expected.layer.b)
+    assert result["steps"] == 8 and result["stop_reason"] == "maximum_updates"
+    continuous = torch.load(tmp_path / "continuous/natural/last.pt", weights_only=True)
+    resumed = torch.load(tmp_path / "resumed/natural/last.pt", weights_only=True)
+    assert continuous["controller"] == resumed["controller"]
+    assert continuous["best_score"] == resumed["best_score"]
+    assert continuous["best_step"] == resumed["best_step"]
+    assert torch.equal(continuous["rng"]["torch"], resumed["rng"]["torch"])
+    for key in ("exp_avg", "exp_avg_sq", "step"):
+        assert torch.equal(continuous["optimizer"]["state"][0][key], resumed["optimizer"]["state"][0][key])
+    cfg["early_stopping"] = dict(min_delta_mm=.005, patience=1, min_steps=2, min_steps_after_decay=2)
+    monkeypatch.setattr(runtime, "RUN", tmp_path / "early")
+    model, teacher = Model(), Model()
+    stopped = training.train(model, teacher, IndexedPairs(), IndexedPairs(), cfg, "natural", 8, 2, {},
+                             point_validation=lambda: 2.)
+    assert stopped["steps"] == 6 and stopped["maximum_steps"] == 8
+    assert stopped["stop_reason"] == "early_stopping"
+    terminal = torch.load(tmp_path / "early/natural/last.pt", weights_only=True)
+    assert terminal["step"] == 6 and terminal["controller"]["decay_step"] == 4

@@ -399,3 +399,117 @@ def compute_tapvid_metrics_frame(
       axis=1,
   )
   return metrics
+
+
+def cycle_point_metrics(prediction_m, reference_m, reference_valid, wall_layer, es_index,
+                        mask_indices, side_m):
+    """三 mask 协议：毫米 EPE；共同物理视野映射到 256 单位；不裁剪预测。"""
+    pred, ref = np.asarray(prediction_m), np.asarray(reference_m)
+    valid = np.asarray(reference_valid, bool).copy()
+    layers = np.asarray(wall_layer)
+    if pred.shape != ref.shape or pred.shape[:-1] != valid.shape or pred.ndim != 3:
+        raise ValueError("Expected matching [T,N,2] tracks and [T,N] validity")
+    if pred.shape[-1] != 2 or layers.shape != (pred.shape[1],) or side_m <= 0:
+        raise ValueError("Invalid coordinate scale or wall layers")
+    if not np.isfinite(pred).all() or not np.isfinite(ref[valid]).all():
+        raise ValueError("Nonfinite predicted or valid reference coordinates")
+    if not 0 < es_index < len(pred) - 1:
+        raise ValueError("ES must lie strictly inside the full cardiac cycle")
+    valid &= valid[0:1]
+    valid[0] = False
+    delta = np.where(valid[..., None], pred - ref, 0)
+    l2_mm = np.linalg.norm(delta, axis=-1) * 1000
+    canonical = delta * (256 / side_m)
+    distances = {"l1": np.abs(canonical).sum(-1), "l2": np.linalg.norm(canonical, axis=-1)}
+    times = np.arange(len(pred))
+    phases = {"whole": times > 0, "systole": (times > 0) & (times <= es_index),
+              "diastole": times > es_index, "unlabelled": ~np.isin(times, mask_indices) & (times > 0)}
+    groups = {"midwall": layers == 2, "all_layers": np.ones(len(layers), bool),
+              "boundary": np.isin(layers, [0, 4]), "internal": np.isin(layers, [1, 2, 3])}
+    strata = {}
+    for phase, selected_times in phases.items():
+        for group, selected_points in groups.items():
+            eligible = valid & selected_times[:, None] & selected_points[None]
+            if not eligible.any():
+                continue
+            scores = {"epe_mm": float(l2_mm[eligible].mean()),
+                      "evaluated_positions": int(eligible.sum()),
+                      "query_points": int((eligible.any(0)).sum())}
+            for threshold in (2, 3, 4):
+                scores[f"sdr_{threshold}_mm"] = float((l2_mm[eligible] <= threshold).mean())
+            for norm, error in distances.items():
+                thresholds = (1, 2, 4) if norm == "l1" else (1, 2, 4, 8, 16)
+                for threshold in thresholds:
+                    scores[f"{norm}_delta_{threshold}"] = float((error[eligible] < threshold).mean())
+                scores[f"{norm}_delta_avg"] = float(np.mean([scores[f"{norm}_delta_{x}"] for x in thresholds]))
+                scores[f"{norm}_mte"] = float(np.mean([np.median(error[eligible[:, p], p])
+                    for p in range(len(layers)) if eligible[:, p].any()]))
+                scores[f"{norm}_mean_error"] = float(error[eligible].mean())
+            strata[f"{phase}/{group}"] = scores
+    if "whole/midwall" not in strata:
+        raise ValueError("No valid middle-wall positions after excluding the query")
+    return {**strata["whole/midwall"], "strata": strata}
+
+
+def aggregate_cycle_records(rows):
+    """先视频均值，再检查等权；保存每个检查，供配对 bootstrap 使用。"""
+    if not rows:
+        raise ValueError("No cycle evaluation records")
+    metric_keys = [k for k in rows[0]["strata"]["whole/midwall"]
+                   if k not in ("evaluated_positions", "query_points")]
+    strata_names = sorted(set.intersection(*(set(row["strata"]) for row in rows)))
+    exams = []
+    for exam_id in sorted({row["exam_id"] for row in rows}):
+        selected = [row for row in rows if row["exam_id"] == exam_id]
+        strata = {name: {key: float(np.mean([row["strata"][name][key] for row in selected]))
+                         for key in metric_keys} for name in strata_names}
+        exams.append({"exam_id": exam_id, "sequences": len(selected), "strata": strata})
+    strata = {name: {key: float(np.mean([exam["strata"][name][key] for exam in exams]))
+                     for key in metric_keys} for name in strata_names}
+    return {"metrics": strata["whole/midwall"], "strata": strata, "exams": exams,
+            "sequences": len(rows), "examinations": len(exams),
+            "evaluated_positions": sum(row["evaluated_positions"] for row in rows),
+            "query_points": sum(row["query_points"] for row in rows)}
+
+
+def landmark_initializations(path):
+    """读取共同检测器输出，只将 ED 预测转换为查询点；不读取参考坐标。"""
+    with np.load(path, allow_pickle=False) as data:
+        ids = data["patient_name"].astype(str)
+        prediction, transforms = data["pred"], data["input_to_mm"]
+        frames, times = data["frame_indices"], data["timestamps_seconds"]
+    if (len(set(ids)) != len(ids) or prediction.shape != (len(ids),10,3,2)
+            or transforms.shape != (len(ids),3,3) or frames.shape != (len(ids),10)
+            or times.shape != (len(ids),10) or not np.isfinite(prediction).all()):
+        raise ValueError("Invalid common detector prediction artifact")
+    query_m = (np.einsum("nij,nkj->nki",transforms[:,:2,:2],prediction[:,0]) + transforms[:,None,:2,2])/1000
+    return {sid: dict(query_m=query_m[i], raw_frames=frames[i], timestamps=times[i]) for i,sid in enumerate(ids)}
+
+
+def landmark_point_metrics(prediction_m, reference_m, side_m=None):
+    difference = np.asarray(prediction_m)-np.asarray(reference_m)
+    error = np.linalg.norm(difference,axis=-1)*1000
+    if error.ndim not in (2,3) or error.shape[-2:] != (10,3) or not np.isfinite(error).all():
+        raise ValueError("Three-landmark evaluation requires finite [10,3,2] tracks")
+    distances = {}
+    if side_m is not None:
+        scale = np.asarray(side_m)
+        if np.any(scale <= 0) or not np.isfinite(scale).all():
+            raise ValueError("Physical side must be positive and finite")
+        canonical = difference*256/(scale[..., None, None, None] if scale.ndim else scale)
+        distances = dict(l1=np.abs(canonical).sum(-1), l2=np.linalg.norm(canonical, axis=-1))
+    def summarize(times, points):
+        values = error[..., times, :][..., points]
+        result = dict(mre_mm=float(values.mean()), std_mm=float(values.std(ddof=0)),
+            sdr_percent={f"{x}mm":float((values<=x).mean()*100) for x in (2,3,4)})
+        for norm, distance in distances.items():
+            selected = distance[..., times, :][..., points]
+            thresholds = (1,2,4) if norm == "l1" else (1,2,4,8,16)
+            for threshold in thresholds:
+                result[f"{norm}_delta_{threshold}"] = float((selected < threshold).mean())
+            result[f"{norm}_delta_avg"] = float(np.mean([result[f"{norm}_delta_{t}"] for t in thresholds]))
+            result[f"{norm}_mte"] = float(np.median(selected, axis=-2).mean())
+        return result
+    return dict(all_frames=summarize(slice(None), slice(None)), endpoint=summarize([0,-1], slice(None)),
+                middle=summarize(slice(1,-1), slice(None)),
+                per_point={str(i):summarize(slice(None), slice(i,i+1)) for i in range(3)}), error

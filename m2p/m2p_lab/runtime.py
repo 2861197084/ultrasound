@@ -9,6 +9,7 @@ from pathlib import Path
 import random
 import shutil
 import subprocess
+import tarfile
 
 import numpy as np
 import torch
@@ -41,7 +42,7 @@ def select_gpu(config):
 
 def scientific_config(config):
     runtime_keys = {"gpu", "run_dir", "loader_workers", "torch_threads", "log_every",
-                    "reserve_gib", "artifact_budget_gib", "eval_chunk_size", "natural_validation_mode"}
+                    "reserve_gib", "artifact_budget_gib", "eval_chunk_size", "natural_validation_mode", "progress"}
     result = {key: value for key, value in config.items() if key not in runtime_keys}
     result.setdefault("dataset", "natural")
     return result
@@ -145,6 +146,44 @@ def save_best(model, path, config, step, metrics, provenance):
             temp.unlink()
     event("best_saved", path=str(path), step=step, bytes=path.stat().st_size, validation=metrics)
     return payload
+
+
+def save_training_state(path, payload, config):
+    """Commit the optimizer, sampler/RNG and selected best model together."""
+    path = Path(path)
+    def size(value):
+        if torch.is_tensor(value):
+            return value.numel() * value.element_size()
+        if isinstance(value, dict):
+            return sum(size(v) for v in value.values())
+        if isinstance(value, (list, tuple)):
+            return sum(size(v) for v in value)
+        return 0
+    guard_disk(config, size(payload) * 2)
+    temp = path.with_name(path.name + ".tmp")
+    try:
+        with temp.open("wb") as handle:
+            torch.save(payload, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        readback = torch.load(temp, map_location="cpu", weights_only=True)
+        if readback["step"] != payload["step"]:
+            raise RuntimeError("Training state did not serialize its update cursor")
+        for key, value in payload["adapter"].items():
+            if not torch.equal(value.cpu(), readback["adapter"][key]):
+                raise RuntimeError(f"Training state tensor mismatch: {key}")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def snapshot_source(paths, destination):
+    """One source snapshot per run; never replace the code used by a prior segment."""
+    if destination.exists():
+        return
+    with tarfile.open(destination, "w:gz") as archive:
+        for path in paths:
+            archive.add(path, arcname=str(path.relative_to(ROOT)))
 
 
 def status(stage, **values):

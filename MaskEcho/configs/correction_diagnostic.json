@@ -1,0 +1,19 @@
+{
+  "run_dir": "runs/correction_diagnostic",
+  "seed": 0,
+  "image_size": 448,
+  "grid_size": 29,
+  "boundary_points": 512,
+  "gn_steps": 3,
+  "cg_steps": 32,
+  "cg_rtol": 0.00001,
+  "lambda_s": 0.1,
+  "lambda_d": 0.01,
+  "max_update_px": 2.0,
+  "times": [0.0, 0.5, 1.0],
+  "inner_radius_px": 75.0,
+  "outer_radius_px": 100.0,
+  "perturbation_px": [1.0, 2.0, 4.0],
+  "perturbations": ["normal", "tangential", "mixed"],
+  "cases": ["static", "rotation", "shortening_shear", "wall_thickening", "capped", "clipped"]
+}

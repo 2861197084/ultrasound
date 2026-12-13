@@ -1,0 +1,22 @@
+{
+  "epochs": 40,
+  "learning_rate": 0.0002,
+  "end_learning_rate": 0.000002,
+  "warmup_epochs": 2,
+  "weight_decay": 0.01,
+  "clip_frames": 24,
+  "train_queries": 256,
+  "train_query_chunk": 32,
+  "eval_query_chunk": 16,
+  "rematerialize": true,
+  "horizontal_flip_probability": 0.5,
+  "time_reverse_probability": 0.5,
+  "intensity_augmentation": true,
+  "checkpoint_interval": 50,
+  "initialization": "weights/tapnet_kubric.npy",
+  "data_root": "data/echoxflow_cycle",
+  "model_selection": "validation/whole/midwall/epe_mm",
+  "occlusion_supervision": "absent; occlusion-specific parameters frozen; official position loss only",
+  "supervision": "all available reference times and five wall layers sampled in native contiguous clips",
+  "bootstrap_replicates": 5000
+}
