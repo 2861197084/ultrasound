@@ -1,0 +1,87 @@
+{
+  "model_config": "../model/tracker.json",
+  "sequence_mode": true,
+  "variant": "P0",
+  "data_root": "data/echoxflow_a4c_cycle5",
+  "run_dir": "runs/hmcqu_all_sources_seed{seed}/finetune",
+  "seed": 0,
+  "data_seed": 0,
+  "epochs": 80,
+  "warmup_epochs": 1,
+  "validation_interval": 1,
+  "checkpoint_interval": 10,
+  "cpu_threads": 4,
+  "lora_learning_rate": 0.0001,
+  "head_learning_rate": 0.0003,
+  "weight_decay": 0.0001,
+  "gradient_clip": 1,
+  "activation_checkpointing": true,
+  "encode_chunk_size": 1,
+  "loss": {
+    "boundary": 0.01,
+    "bending": 0.001,
+    "outside": 0.01
+  },
+  "constraint_weight": 1,
+  "distillation_weight": 1,
+  "refinement_steps": 3,
+  "synthetic_correspondence_weight": 0,
+  "temporal_deformation_weight": 4.844347643029323e-07,
+  "pretraining": {
+    "data_root": "data/multidata_a4c_hmcqu",
+    "run_dir": "runs/hmcqu_all_sources_seed{seed}/pretrain",
+    "max_steps": 30000,
+    "warmup_steps": 157,
+    "checkpoint_interval": 100,
+    "synthetic_correspondence_weight": 0.08448648635011431,
+    "synthetic_correspondence_mode": "features",
+    "sampling_mode": "source_quota_permutation",
+    "heldout_data_root": "data/echoxflow_a4c_cycle5",
+    "learning_rate_schedule": "validation_plateau",
+    "temporal_deformation_weight": 0,
+    "selection_mode": "validation_best",
+    "min_steps": 16500,
+    "validation_interval_steps": 100,
+    "validation_data_root": "data/echoxflow_a4c_cycle5",
+    "validation_schedule": {
+      "factor": 0.5,
+      "reduce_patience": 4,
+      "min_delta_mm": 0.001,
+      "min_lrs": [
+        1e-06,
+        3e-06
+      ],
+      "min_epochs": 33,
+      "stop_patience": 10
+    },
+    "require_full_coverage": true,
+    "sources": [
+      "echonet_dynamic",
+      "camus",
+      "cardiacudc",
+      "synthetic_camus",
+      "segrwma",
+      "hmcqu"
+    ],
+    "selection_min_steps": 0,
+    "scheduling_interval_steps": 500
+  },
+  "refinement_statistics": "moments",
+  "learning_rate_schedule": "validation_plateau",
+  "validation_schedule": {
+    "factor": 0.5,
+    "reduce_patience": 4,
+    "min_delta_mm": 0.001,
+    "min_lrs": [
+      1e-06,
+      3e-06
+    ],
+    "min_epochs": 10,
+    "stop_patience": 10
+  },
+  "temporal_deformation_mode": "strain",
+  "refinement_aggregation": "reliability_attention",
+  "aggregation_dim": 32,
+  "aggregation_sigma_px": 64.0,
+  "aggregation_eps": 0.001
+}

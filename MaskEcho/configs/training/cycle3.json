@@ -1,0 +1,27 @@
+{
+  "model_config": "../model/tracker.json",
+  "sequence_mode": true,
+  "variant": "P0",
+  "data_root": "data/echoxflow_a4c_cycle3",
+  "run_dir": "runs/cycle3_{variant}{ablation}_seed{seed}",
+  "seed": 0,
+  "data_seed": 0,
+  "epochs": 30,
+  "warmup_epochs": 1,
+  "validation_interval": 1,
+  "checkpoint_interval": 10,
+  "cpu_threads": 4,
+  "lora_learning_rate": 0.0001,
+  "head_learning_rate": 0.0003,
+  "weight_decay": 0.0001,
+  "gradient_clip": 1.0,
+  "activation_checkpointing": true,
+  "encode_chunk_size": 1,
+  "loss": {
+    "boundary": 0.01,
+    "bending": 0.001,
+    "outside": 0.01
+  },
+  "constraint_weight": 1.0,
+  "distillation_weight": 1.0
+}
