@@ -27,10 +27,11 @@ class IndexedPairs(Dataset):
 
 def test_best_recovery_preserves_original_logs_and_checkpoint(tmp_path, monkeypatch):
     cfg = {"reserve_gib": 35, "artifact_budget_gib": 2}
-    fields = ["step", "seconds", "valid_lsc_groups"]
+    fields = ["step", "seconds", "total"]
     with (tmp_path / "training.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields); writer.writeheader()
-        writer.writerows(dict(step=i, seconds=i*.4, valid_lsc_groups=.5) for i in range(1, 7))
+        writer.writerows(dict(step=i, seconds=i*.4, total=.5) for i in range(1, 7))
+        f.write("7,2.8,")  # 中断时只写了一部分的末行，归档保留，不能计入完成步数。
     original = (tmp_path / "training.csv").read_bytes()
     (tmp_path / "validation.jsonl").write_text(''.join(json.dumps(dict(step=i, total=1.0 if i == 3 else 2.0))+'\n' for i in [3, 6]))
     torch.save(dict(step=3, adapter={"layer.b": torch.tensor([.2])}, config=cfg,
@@ -50,12 +51,25 @@ def test_best_recovery_preserves_original_logs_and_checkpoint(tmp_path, monkeypa
     assert not result["exact_resume"]
 
 
+@pytest.mark.parametrize("damaged", ["2,0.8", "2,0.8,0.3,extra"])
+def test_recovery_rejects_corrupt_interior_rows_before_changing_files(tmp_path, damaged):
+    cfg = {"reserve_gib": 35, "artifact_budget_gib": 2}
+    path = tmp_path / "training.csv"
+    original = f"step,seconds,total\n1,0.4,0.5\n{damaged}\n3,1.2,0.2\n"
+    path.write_text(original)
+    torch.save(dict(step=1, adapter={"layer.b": torch.tensor([.2])}, config=cfg), tmp_path / "best.pt")
+    with pytest.raises(RuntimeError, match="Malformed training history"):
+        recovery.prepare_best_resume(tmp_path, cfg, 8)
+    assert path.read_text() == original
+    assert not (tmp_path / "segments").exists()
+
+
 @pytest.mark.parametrize("start, expected_rates", [(3, [.01, .01, .001, .001, .001]), (6, [.001, .001])])
 def test_recovery_uses_correct_data_cursor_lr_and_keeps_better_checkpoint(tmp_path, monkeypatch, start, expected_rates):
     cfg = dict(learning_rate=.01, weight_decay=0, decay_step=5, decay_factor=.1,
                effective_batch=2, micro_batch=2, loader_workers=0, log_every=1)
     run = tmp_path / "natural"; run.mkdir()
-    fields = ['step','seconds','step_seconds','lr','micro_batch','total','lsc','mlc','mbc','foreground_mass','valid_lsc_groups']
+    fields = ['step','seconds','step_seconds','lr','micro_batch','total','lsc','mlc','mbc','foreground_mass']
     with (run / "training.csv").open('w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=fields); writer.writeheader()
         for i in range(1, start+1):
@@ -68,7 +82,7 @@ def test_recovery_uses_correct_data_cursor_lr_and_keeps_better_checkpoint(tmp_pa
     def step(model, teacher, optimizer, batch, micro):
         seen.extend(batch['image0'][:,0].tolist()); rates.append(optimizer.param_groups[0]['lr'])
         optimizer.zero_grad(); model.layer.b.square().sum().backward(); optimizer.step()
-        return dict(total=2.,lsc=1.,mlc=1.,mbc=1.,foreground_mass=.5,valid_lsc_groups=.5), micro
+        return dict(total=2.,lsc=1.,mlc=1.,mbc=1.,foreground_mass=.5), micro
     monkeypatch.setattr(runtime, 'RUN', tmp_path)
     monkeypatch.setattr(training, 'accumulated_step', step)
     monkeypatch.setattr(training, 'validate', lambda *a: {'total': 2.0})
@@ -156,7 +170,7 @@ def test_full_resume_replays_samples_rng_optimizer_and_best(tmp_path, monkeypatc
         noise = torch.rand(()) + np.random.rand() + random.random()
         ((model.layer.b - noise)**2).sum().backward()
         optimizer.step()
-        return dict(total=float(noise), valid_lsc_groups=1.), micro
+        return dict(total=float(noise)), micro
     monkeypatch.setattr(training, "accumulated_step", update)
     def run(path, resumed=None, info=None):
         monkeypatch.setattr(runtime, "RUN", path)

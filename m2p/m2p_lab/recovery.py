@@ -54,7 +54,15 @@ def _prepare_resume(out, cfg, target_steps, *, exact):
     training = out / "training.csv"
     with training.open() as handle:
         reader = csv.DictReader(handle)
-        fields, rows = reader.fieldnames, [r for r in reader if r.get("valid_lsc_groups") is not None]
+        fields = reader.fieldnames
+        if not fields or not {"step", "seconds", "total"} <= set(fields):
+            raise RuntimeError("Missing training history columns")
+        rows = list(reader)
+    # 异常退出只可能截断最后一行。中间缺列、数据多列或步数中断均拒绝恢复。
+    if rows and None not in rows[-1] and any(value in (None, "") for value in rows[-1].values()):
+        rows.pop()
+    if any(None in row or any(value in (None, "") for value in row.values()) for row in rows):
+        raise RuntimeError("Malformed training history row")
     if not rows or any(int(r["step"]) != i + 1 for i, r in enumerate(rows)):
         raise RuntimeError("Training history is not a continuous sequence")
     if int(rows[-1]["step"]) < start:

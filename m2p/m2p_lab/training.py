@@ -13,7 +13,7 @@ import torch
 from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
-from .model import objective, teacher_targets
+from .model import objective
 from . import runtime
 from .runtime import atomic_json, event, guard_disk, save_best, save_training_state, status
 from .recovery import capture_rng, restore_rng
@@ -78,28 +78,17 @@ def accumulated_step(model, teacher, optimizer, batch, micro_batch):
     total_size = len(batch["image0"])
     if total_size < 1 or micro_batch < 1:
         raise ValueError("Batch sizes must be positive")
-    # Transfer each tensor once; only the student activations are micro-batched.
+    # 每个样本有相同的 G × K 个点，三项损失均可按子批实际样本数加权。
     full_batch = gpu_batch(batch)
     while True:
         optimizer.zero_grad(set_to_none=True)
         sums = {}
-        prepared_targets = []
         try:
-            for begin in range(0, total_size, micro_batch):
-                end = min(total_size, begin + micro_batch)
-                part = {key: value[begin:end] for key, value in full_batch.items()}
-                prepared_targets.append(teacher_targets(teacher, part, model.config))
-            valid_count = torch.stack([target[1].sum() for target in prepared_targets]).sum().clamp_min(1)
             for begin in range(0, total_size, micro_batch):
                 end = min(total_size, begin + micro_batch)
                 weight = (end - begin) / total_size
                 part = {key: value[begin:end] for key, value in full_batch.items()}
-                # After multiplication by weight, every valid LSC group has the
-                # same denominator across the whole effective batch. MLC/MBC
-                # retain their ordinary per-sample mean weighting.
-                loss, values = objective(model, teacher, part,
-                                         targets=prepared_targets[begin // micro_batch],
-                                         lsc_denominator=valid_count * weight)
+                loss, values = objective(model, teacher, part)
                 if not torch.isfinite(loss):
                     raise RuntimeError("Nonfinite training objective")
                 (loss * weight).backward()
@@ -117,7 +106,6 @@ def accumulated_step(model, teacher, optimizer, batch, micro_batch):
             micro_batch = 1
             loss = values = None
             sums.clear()
-            prepared_targets.clear()
             torch.cuda.empty_cache()
             event("micro_batch_reduced", new_micro_batch=1, accumulation=total_size)
 

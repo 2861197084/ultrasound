@@ -66,11 +66,21 @@ def grouped_queries(mask, rng, groups=12, points=12, max_pixels=4096, iterations
     return np.stack(result)
 
 
+def _centroid(points):
+    """以首点为原点求均值，使完全重合的坐标在浮点运算后仍有精确的零方差。"""
+    origin = points[..., :1, :]
+    return origin + (points - origin).mean(-2, keepdim=True)
+
+
 @torch.no_grad()
-def similarity_transform(source, target, eps=1e-6):
-    """Least-squares orientation-preserving 2D similarity, with degeneracy mask."""
+def similarity_transform(source, target):
+    """按式 (5) 拟合逐组二维相似变换，点按行存储，不允许镜像。"""
+    if source.shape != target.shape or source.ndim < 2 or source.shape[-1] != 2 or not source.shape[-2]:
+        raise ValueError("Expected matching, nonempty (..., K, 2) point sets")
     source, target = source.float(), target.float()
-    mx, my = source.mean(-2, keepdim=True), target.mean(-2, keepdim=True)
+    if not (torch.isfinite(source).all() & torch.isfinite(target).all()):
+        raise ValueError("Nonfinite local correspondences")
+    mx, my = _centroid(source), _centroid(target)
     x, y = source - mx, target - my
     covariance = x.transpose(-1, -2) @ y
     u, singular, vh = torch.linalg.svd(covariance)
@@ -78,22 +88,26 @@ def similarity_transform(source, target, eps=1e-6):
     diagonal = torch.stack((torch.ones_like(sign), sign), -1)
     rotation = (u * diagonal.unsqueeze(-2)) @ vh
     variance = x.square().sum((-2, -1))
-    scale = (singular * diagonal).sum(-1) / variance.clamp_min(eps)
-    valid = (variance > eps) & (y.square().sum((-2, -1)) > eps) & (scale > eps)
-    for points in (source, target):
-        distances = torch.cdist(points, points)
-        distances = distances + torch.eye(points.shape[-2], device=points.device) * 1e6
-        valid &= distances.amin((-2, -1)) > 1e-3
-    return rotation, scale, mx, my, valid
+    # 源点全重合时尺度不可辨识，零协方差给出零分子。取尺度零，传播到目标质心。
+    denominator = torch.where(variance > 0, variance, torch.ones_like(variance))
+    scale = (singular * diagonal).sum(-1) / denominator
+    return rotation, scale, mx, my
 
 
 @torch.no_grad()
 def teacher_pseudopoints(queries, matched, confidence, top_k=3):
+    """式 (4)–(6) 直接保留置信度最高的匹配，其余点由本组变换推算。"""
+    if (queries.ndim < 2 or queries.shape[-1] != 2 or queries.shape != matched.shape
+            or queries.shape[:-1] != confidence.shape):
+        raise ValueError("Query points, teacher matches and confidence must align")
+    if not 1 <= top_k <= queries.shape[-2] or not torch.isfinite(confidence).all():
+        raise ValueError("Invalid teacher match count or nonfinite confidence")
+    queries, matched = queries.float(), matched.float()
     ids = confidence.topk(top_k, dim=-1).indices
     gather = ids.unsqueeze(-1).expand(*ids.shape, 2)
     source = queries.gather(-2, gather)
     target = matched.gather(-2, gather)
-    rotation, scale, mx, my, valid = similarity_transform(source, target)
+    rotation, scale, mx, my = similarity_transform(source, target)
     pseudo = ((queries - mx) @ rotation) * scale[..., None, None] + my
     pseudo.scatter_(-2, gather, target)
-    return pseudo, valid
+    return pseudo

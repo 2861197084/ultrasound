@@ -14,7 +14,7 @@ from m2p_lab.data import build_vos_records
 from m2p_lab.evaluation import official_metrics
 from m2p_lab.geometry import (boundary_distances, grouped_queries, pixel_grid,
                               sample_pixels, similarity_transform, teacher_pseudopoints)
-from m2p_lab.model import LoRALinear, M2P, local_soft_argmax, objective
+from m2p_lab.model import LoRALinear, M2P, local_soft_argmax, local_structure_loss, objective
 from m2p_lab import runtime
 from m2p_lab.runtime import check_gpu, load_config, save_best, seed_everything
 
@@ -29,17 +29,16 @@ def test_pixel_sampling_and_coordinate_gradients():
     assert torch.allclose(points.grad, torch.tensor([[[1., 2.], [1., 2.]]]), atol=1e-5)
 
 
-def test_known_similarity_and_degeneracy():
+def test_known_similarity_preserves_orientation():
     source = torch.tensor([[[2., 3.], [30., 7.], [9., 35.]]])
     theta = 0.3
     rotation = torch.tensor([[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]])
     target = 1.25 * source @ rotation.T + torch.tensor([7., -5.])
-    r, scale, mx, my, valid = similarity_transform(source, target)
+    r, scale, mx, my = similarity_transform(source, target)
     recovered = (source - mx) @ r * scale[:, None, None] + my
-    assert valid.all()
+    torch.testing.assert_close(torch.linalg.det(r), torch.ones(1))
+    torch.testing.assert_close(scale, torch.tensor([1.25]))
     assert torch.allclose(recovered, target, atol=1e-4)
-    *_, valid = similarity_transform(source, torch.ones_like(source))
-    assert not valid.any()
 
 
 def test_teacher_pseudopoints_recover_motion():
@@ -47,9 +46,51 @@ def test_teacher_pseudopoints_recover_motion():
     target = source * 1.2 + torch.tensor([3., 4.])
     confidence = torch.tensor([[[1., .9, .8, .2, .1]]])
     noisy = target.clone(); noisy[..., 3:, :] += 30
-    predicted, valid = teacher_pseudopoints(source, noisy, confidence)
-    assert valid.all()
+    predicted = teacher_pseudopoints(source, noisy, confidence)
     assert torch.allclose(predicted, target, atol=1e-4)
+
+
+def test_repeated_matches_preserve_the_three_anchors_and_fit_the_remaining_points():
+    # 最高分为第 2、4、5 点。前两对匹配落在同一目标位置，不补选低分点。
+    source = torch.tensor([[[[2., 2.], [0., 0.], [1., 0.], [2., 0.], [0., 2.]]]])
+    matched = torch.tensor([[[[99., 1.], [4., 5.], [2., 88.], [4., 5.], [4., 7.]]]], requires_grad=True)
+    confidence = torch.tensor([[[.1, .9, .2, .8, .7]]])
+    predicted = teacher_pseudopoints(source, matched, confidence)
+    # 最小二乘解为 (0.5x + 0.25y + 3.5, -0.25x + 0.5y + 5.5)。
+    expected = torch.tensor([[[[5., 6.], [4., 5.], [4., 5.25], [4., 5.], [4., 7.]]]])
+    torch.testing.assert_close(predicted, expected)
+    assert not predicted.requires_grad
+
+
+def test_all_targets_coincident_and_zero_source_spread_are_still_supervised():
+    source = torch.tensor([[[[0., 0.], [1., 0.], [2., 2.], [3., 4.]],
+                            [[0.1, 0.2], [0.1, 0.2], [0.1, 0.2], [7., 9.]]]])
+    matched = torch.tensor([[[[5., 7.], [5., 7.], [5., 7.], [45., 20.]],
+                             [[0., 1.], [3., 4.], [6., 7.], [99., 99.]]]])
+    confidence = torch.tensor([1., .9, .8, .7]).expand(1, 2, 4)
+    pseudo = teacher_pseudopoints(source, matched, confidence)
+    torch.testing.assert_close(pseudo[..., :3, :], matched[..., :3, :])
+    torch.testing.assert_close(pseudo[..., 3, :], torch.tensor([[[5., 7.], [3., 4.]]]))
+    assert torch.isfinite(pseudo).all()
+
+    # Huber(2) + Huber(-0.5) = 1.625，第二组两个坐标合计 0.5。
+    errors = torch.tensor([[2., -0.5], [0., 1.]]).reshape(1, 2, 1, 2)
+    student = (pseudo + errors).requires_grad_(True)
+    loss = local_structure_loss(student, pseudo, delta=1.)
+    torch.testing.assert_close(loss, torch.tensor((1.625 + .5) / 2))
+    loss.backward()
+    torch.testing.assert_close(student.grad, errors.clamp(-1, 1).expand_as(student) / 8)
+
+
+def test_invalid_teacher_evidence_is_not_silently_filtered():
+    queries = torch.ones(1, 1, 4, 2)
+    confidence = torch.ones(1, 1, 4)
+    with pytest.raises(ValueError, match="nonfinite confidence"):
+        teacher_pseudopoints(queries, queries, confidence * float("nan"))
+    with pytest.raises(ValueError, match="Nonfinite local"):
+        teacher_pseudopoints(queries, queries * float("inf"), confidence)
+    with pytest.raises(ValueError, match="shape"):
+        local_structure_loss(queries, queries[:, :, :1], delta=1.)
 
 
 def test_queries_stay_inside_foreground_and_are_reproducible():

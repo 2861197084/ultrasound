@@ -160,7 +160,7 @@ class M2P(nn.Module):
 
 @torch.no_grad()
 def teacher_targets(teacher, batch, cfg):
-    """Frozen correspondences, reusable across the accumulation loss passes."""
+    """用冻结骨干的相关图生成所有局部组的伪对应点。"""
     b, g, k, _ = batch["queries"].shape
     queries = batch["queries"].reshape(b, g * k, 2)
     with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -174,17 +174,23 @@ def teacher_targets(teacher, batch, cfg):
     return teacher_pseudopoints(batch["queries"], matched, confidence, cfg["top_matches"])
 
 
-def objective(model, teacher, batch, *, targets=None, lsc_denominator=None):
+def local_structure_loss(predicted, pseudo, delta):
+    """式 (7) 先加总每点两个坐标的 Huber 损失，再对 B × G × K 等权平均。"""
+    if (predicted.shape != pseudo.shape or predicted.ndim != 4
+            or predicted.shape[-1] != 2 or not predicted.numel()):
+        raise ValueError("Expected predicted and teacher points of shape (B, G, K, 2)")
+    return F.huber_loss(predicted, pseudo, reduction="none", delta=delta).sum(-1).mean()
+
+
+def objective(model, teacher, batch):
     cfg = model.config
     b, g, k, _ = batch["queries"].shape
     queries = batch["queries"].reshape(b, g * k, 2)
-    pseudo, valid_groups = teacher_targets(teacher, batch, cfg) if targets is None else targets
+    pseudo = teacher_targets(teacher, batch, cfg)
     with torch.autocast("cuda", dtype=torch.bfloat16):
         xy, probabilities, _ = model.predict_pair(batch["image0"], batch["image1"], queries)
     predicted = xy.float().reshape(b, g, k, 2)
-    point_loss = F.huber_loss(predicted, pseudo, reduction="none", delta=cfg["huber_delta"]).sum(-1).mean(-1)
-    denominator = valid_groups.sum().clamp_min(1) if lsc_denominator is None else lsc_denominator
-    lsc = (point_loss * valid_groups).sum() / denominator
+    lsc = local_structure_loss(predicted, pseudo, cfg["huber_delta"])
     fh, fw = probabilities.shape[-2:]
     centers = pixel_grid(fh, fw, stride=14, offset=7, device=xy.device).reshape(1, -1, 2).expand(b, -1, -1)
     target_mask = sample_pixels(batch["mask1"][:, None], centers)[..., 0].reshape(b, 1, fh, fw)
@@ -198,5 +204,5 @@ def objective(model, teacher, batch, *, targets=None, lsc_denominator=None):
     mbc = ((weights * (n0 - n1).abs()).sum(-1) / (weights.sum(-1) + cfg["epsilon"])).mean()
     total = cfg["loss_weights"][0] * lsc + cfg["loss_weights"][1] * mlc + cfg["loss_weights"][2] * mbc
     metrics = dict(total=total.detach(), lsc=lsc.detach(), mlc=mlc.detach(), mbc=mbc.detach(),
-                   foreground_mass=mass.mean().detach(), valid_lsc_groups=valid_groups.float().mean())
+                   foreground_mass=mass.mean().detach())
     return total, metrics

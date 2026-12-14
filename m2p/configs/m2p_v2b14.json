@@ -47,7 +47,7 @@
     "Sample videos uniformly from the combined training set; choose an object and two distinct annotated frames uniformly, resampling invalid small objects.",
     "K-means uses up to 4096 uniformly sampled foreground pixels and 10 Lloyd iterations; FPS selects 12 queries per cluster, repeating only in undersized nonempty clusters.",
     "Two normalized 3x3 convolutions with 16 hidden channels and ReLU follow the cited DINO-Tracker head; local radius 35 input pixels, softmax temperature 1.",
-    "The top three teacher matches supervise their own queries; the estimated similarity transform supervises the remaining nine, following Eqs. 4-6. Degenerate groups do not contribute to LSC.",
+    "Eqs. 4-7 retain the three highest-confidence teacher matches and propagate to the other nine by a proper 2D similarity fit. LSC averages all G*K points, including coincident matches. For zero source variance use scale zero and the target centroid.",
     "RandomAffine magnitudes and ColorJitter strength are reproduction defaults, not published M2P hyperparameters.",
     "Primary TAP-Vid metric is visible-point delta average. Match confidence is not a calibrated occlusion predictor; do not claim reproduction of AJ/OA without an occlusion protocol."
   ],
