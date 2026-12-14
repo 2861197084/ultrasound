@@ -96,11 +96,16 @@ def prediction_objective(stages, source_points, target_points, image_size, *, su
                      stage_loss=[float(value.detach()) for value in losses])
 
 
+def augmentation_rng(seed, update_index, video_id):
+    """按累计更新号复现增强，不消耗样本顺序或网络的随机流。"""
+    digest = hashlib.sha256(f"{seed}:{update_index}:{video_id}".encode()).digest()
+    augmentation_seed = int.from_bytes(digest[:8], "little")
+    return augmentation_seed, np.random.default_rng(augmentation_seed)
+
+
 def synthetic_correspondence_loss(model, images, sector, sample, settings, seed, update_index, *, mode="features"):
     """每次更新取一张已有mask的训练帧；独立随机流可由累计更新编号重建。"""
-    digest = hashlib.sha256(f'{seed}:{update_index}:{sample["id"]}'.encode()).digest()
-    augmentation_seed = int.from_bytes(digest[:8], "little")
-    rng = np.random.default_rng(augmentation_seed)
+    augmentation_seed, rng = augmentation_rng(seed, update_index, sample["id"])
     mask_index = int(rng.integers(len(sample["mask_frame_indices"])))
     frame = int(sample["mask_frame_indices"][mask_index])
     roi = matching_roi(sample, mask_index, settings["neighborhood_px"])

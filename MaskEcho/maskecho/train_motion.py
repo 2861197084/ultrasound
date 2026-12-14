@@ -250,6 +250,8 @@ def main():
                                 help="跨数据集初始化：加载已完成预训练的权重，重置优化器与样本随机流")
     parser.add_argument("--pretrain", action="store_true", help="使用pretraining配置执行多源mask预训练，支持固定预算或验证选模")
     parser.add_argument("--epochs", type=int, help="本次训练阶段的完整遍历次数")
+    parser.add_argument("--learning-rate-schedule", choices=("cosine", "validation_plateau"),
+                        help="整周期训练的学习率日程；固定预算比较使用 cosine")
     parser.add_argument("--lora-learning-rate", type=float)
     parser.add_argument("--head-learning-rate", type=float)
     parser.add_argument("--refinement-steps", type=int, choices=(1, 2, 3),
@@ -266,6 +268,9 @@ def main():
                         help="已知合成形变的对应监督权重；0为关闭，推理结构不变")
     parser.add_argument("--synthetic-correspondence-mode", choices=("features", "final", "stages"),
                         help="监督局部特征、最终位移，或粗预测和全部细化阶段；默认features")
+    parser.add_argument("--paired-warp", choices=("none", "random", "interior_random", "tangent"),
+                        help="五张心肌标注的续训对照，默认关闭。普通、内部随机、内部沿壁形变")
+    parser.add_argument("--paired-warp-weight", type=float, help="双向扰动位移差损失的固定权重")
     parser.add_argument("--temporal-deformation-weight", type=float,
                         help="整周期心肌形变时间加速度损失权重；0为关闭")
     parser.add_argument("--temporal-deformation-mode", choices=("strain", "coordinates"),
@@ -318,9 +323,19 @@ def main():
         cfg["train_exams"] = args.train_exams
     if args.train_correction is not None:
         cfg["train_correction"] = args.train_correction
+    if (args.learning_rate_schedule is not None or args.paired_warp is not None or
+            args.paired_warp_weight is not None or cfg.get("paired_warp", "none") != "none" or
+            cfg.get("paired_warp_weight", 0.)) and (args.pretrain or not cfg.get("sequence_mode")):
+        parser.error("These schedule and paired-warp options require whole-cycle target training")
+    if args.learning_rate_schedule is not None:
+        cfg["learning_rate_schedule"] = args.learning_rate_schedule
+        if args.learning_rate_schedule == "cosine":
+            cfg.pop("validation_schedule", None)
+        elif "validation_schedule" not in cfg:
+            parser.error("validation_plateau requires validation_schedule settings")
     for key in ("epochs", "lora_learning_rate", "head_learning_rate", "refinement_steps", "refinement_features",
                 "refinement_context", "refinement_matching", "refinement_resampling", "synthetic_correspondence_weight", "data_root",
-                "synthetic_correspondence_mode",
+                "synthetic_correspondence_mode", "paired_warp", "paired_warp_weight",
                 "temporal_deformation_weight", "temporal_deformation_mode"):
         value = getattr(args, key)
         if value is not None:

@@ -2,7 +2,7 @@
 
 给定二维心尖四腔切面（A4C）的完整心动周期，以及第一帧上的查询点，MaskEcho 预测每一帧的点坐标。训练时用少数帧的二值心肌区域（mask）约束运动，正常推理无需 mask。
 
-- 研究动机、近期文献与拟验证的方法见[论文选题与研究设计](research_plan.md)。
+- 研究动机、近期文献与验证方案见[论文选题与研究设计](research_plan.md)。
 - 从[准备数据](#3-准备数据)开始复现，用[训练与恢复](#4-训练与恢复)和[独立评测](#5-独立评测)运行。具体实验见[报告索引](#8-实验报告索引)。
 
 ## 1. 模型与输入
@@ -87,6 +87,14 @@ run=runs/cycle5_refine2_seed0_new
 
 跨种子对照用 `--seed 0`、`1`、`2` 分开运行。`data_seed=0` 固定数据顺序。历史报告中的权重路径记录当时的运行，恢复前另查对应文件是否留存。
 
+### 4.1 同一目标帧的双向扰动
+
+[成对形变](maskecho/paired_warp.py)只用于五帧标注的整周期 P0 续训。每次在同一局部区域生成方向相反的两张图，要求同一个起始点的两次预测之差符合人工位移。冻结的共同起点决定查询位置。推理时只用原模型。
+
+1. 设 `study=runs/cycle5_pair_seed0`、`run=$study/common`。共同起点沿用第 4 节训练入口，将配置换为 `configs/motion_multidata_v3.json`，显式指定 `--data-root`、`--run-dir`、`--epochs 30 --learning-rate-schedule cosine`。该配置自带三次细化，不传 `--refinement-steps 2`、`--pretrain` 或任何外部检查点。
+2. 用 `.venv-train/bin/python -B -m maskecho.diagnose_motion --protocol paired_warp --scope train --checkpoint "$run/last.pt" --output-dir "$study/calibration"` 测量续训顺序前 16 段的梯度，不更新模型。读取 `diagnostics.json` 的 `paired_warp_weight`。
+3. 各组使用相同配置、数据、种子和余弦日程，以 `--warm-start "$run/last.pt"` 另起目录，预算和学习率见上表的 10 轮续训示例。原训练保持默认关闭。三种增强分别传 `--paired-warp random`（普通）、`interior_random`（心肌内随机）或 `tangent`（心肌内沿壁），同时传相同的 `--paired-warp-weight`。恢复时保留共同起点和全部参数。
+
 ## 5. 独立评测
 
 ```bash
@@ -100,7 +108,7 @@ run=runs/cycle5_refine2_seed0_new
 - 主指标是心肌中层的平均欧氏位置误差（EPE，毫米）。排除起始帧，只统计起始和目标时刻均有效的参考，预测越界仍计分。另报五层、边界、内部三层，以及收缩期、舒张期和未标注时刻。先在视频内汇总，再对检查内视频平均，最后检查等权。
 - 公共尺度将方形物理视野映射到 256，原生像素误差乘 `256/447`。L1 δ 用 1/2/4，L2 δ 用 1/2/4/8/16，均严格小于阈值。MTE 先取每点时间中位数再平均，SDR 用小于等于 2/3/4 毫米。无真实遮挡标注时不报 AJ/OA。
 - `--complete-metrics` 增加每视频参考位移最高四分位组、形变和 5,000 次检查级重采样区间。EchoXFlow 另有 `proposal.directional`，按各层当前参考轮廓的局部切线分解误差，排除无效邻点。`proposal.deformation` 记录纵向与径向材料边的相对长度变化、峰值、时间二阶差分和运动幅度。
-- 配对时加 `--compare <另一评测JSON>`，差值为本次减另一次。跨预算时两边都加 `--common-label-roots <三张根> <五张根>`，配对时再加 `--label-budget-comparison`。跨 A/B/C 位置时列全三个根，配对用 `--label-position-comparison`。统一用排除标注并集的 `common_unlabeled/*`。
+- 配对时加 `--compare <另一评测JSON>`，差值为本次减另一次。两边都有方向指标时，`comparison.directional` 给出配对区间。同一标注方案用 `unlabeled/interior`。跨预算时两边都加 `--common-label-roots <三张根> <五张根>`，配对时再加 `--label-budget-comparison`。跨 A/B/C 位置时列全三个根，配对用 `--label-position-comparison`。跨方案用排除标注并集的 `common_unlabeled/*`。
 - 三点副表单独用 `--landmark-initialization <本项目内的检测预测副本>`，只用同种子检测器的 ED 初值，在 ED 到 ES 的十个真实帧上评价。计时另用 `--benchmark`，预热三段后全划分三遍，计入设备传输，不含磁盘读取与指标计算。两项均不与 `--complete-metrics` 合用。
 - [Synthetic CAMUS](maskecho/synthetic_camus.py) 用 `--external-synthetic clean` 或 `artifact` 分别输出。98 个病例各两版，五层各 36 点，时间按提供序列归一化，末帧不视为 ED₂。只有训练未使用相关仿真和真实来源病例时，才作独立外测。
 
@@ -152,6 +160,7 @@ base=runs/hmcqu_myocardium_seed0_new
 
 | 主题 | 报告 |
 | --- | --- |
+| 沿壁点追踪 | [五帧标注与双向纹理扰动对照](runs/cycle5_pair_seed0/experiment_report.md) |
 | 辅助数据 | [HMC-QU 三组](runs/hmcqu_all_sources_seed0/experiment_report.md) · [五来源 v3 与可靠性聚合](runs/multidata_a4c_v3_seed0/experiment_report.md) · [三来源](runs/multidata_three_sources_seed0/experiment_report.md) · [v2](runs/multidata_a4c_v2_seed0/experiment_report.md) · [v1](runs/multidata_cycle5_seed0/experiment_report.md) |
 | 三张与五张 | [固定预算与细化训练](runs/cycle5_p0_refine2_native_warm_seed0/experiment_report.md) · [三张原生续训](runs/cycle3_p0_refine2_native_warm_seed0/experiment_report.md) · [五张起点](runs/cycle5_p0_seed0/experiment_report.md) · [五张续训](runs/cycle5_p0_refine2_warm_seed0/experiment_report.md) |
 | 续训前的基础阶段 | [三张两次细化](runs/cycle3_p0_refine2_native_seed0/experiment_report.md) · [五张两次细化](runs/cycle5_p0_refine2_native_seed0/experiment_report.md) · [形变邻域](runs/cycle5_p0_refine2_deformed_patch_native_seed0/experiment_report.md) · [端点加权](runs/cycle5_p0_refine2_native_ep075_seed0/experiment_report.md) |

@@ -21,6 +21,7 @@ from .experiment import ROOT, provenance, save_run, sha256, write_json
 from .motion import MotionProposal, observation_tensors
 from .motion_loss import MotionLoss, dense_mapping, local_ncc_loss, sample_image, temporal_deformation_loss
 from .observations import matching_roi, sample_observations
+from .paired_warp import MODES as WARP_MODES, PAIRED_WARP, paired_warp_loss
 from .progress import Progress
 from .trajectory import TrajectoryConstraints, TrajectoryCorrector
 
@@ -82,10 +83,14 @@ def constraint_inputs(sample, features, cfg, observations=None):
         observations=observations, **cfg["trajectory_constraints"])
 
 
-def sequence_update(model, sample, cfg, optimizer, loss_fn, device, observations=None, *, update_index=0):
+def sequence_update(model, sample, cfg, optimizer, loss_fn, device, observations=None, *,
+                    update_index=0, teacher=None, backward_only=False):
     """逐帧累积网格梯度，最后一次反传网络，避免保留T份高分辨率LNCC图。"""
     model.train()
-    optimizer.zero_grad(set_to_none=True)
+    if backward_only:
+        model.zero_grad(set_to_none=True)
+    else:
+        optimizer.zero_grad(set_to_none=True)
     images = torch.as_tensor(sample["images"], device=device).float()/255
     sector = torch.as_tensor(sample["sector_mask"], device=device)[None, None]
     times = torch.as_tensor(sample["timestamps"], device=device)
@@ -208,15 +213,32 @@ def sequence_update(model, sample, cfg, optimizer, loss_fn, device, observations
             raise FloatingPointError(f'Nonfinite synthetic correspondence loss: {sample["id"]}')
         auxiliary.backward()
         values["synthetic_correspondence"] = float(auxiliary.detach())
+    paired = None
+    if cfg.get("paired_warp", "none") != "none":
+        if teacher is None or teacher is model:
+            raise ValueError("Paired warp requires the frozen common starting model")
+        auxiliary, paired = paired_warp_loss(model, teacher, images, sector, sample, observations,
+            cfg["paired_warp_settings"], cfg["seed"], update_index, cfg["paired_warp"])
+        auxiliary = cfg["paired_warp_weight"]*auxiliary
+        if not torch.isfinite(auxiliary):
+            raise FloatingPointError(f'Nonfinite paired loss: {sample["id"]}')
+        auxiliary.backward()
+        values["paired_warp"] = float(auxiliary.detach())
     parameters = [p for p in model.parameters() if p.requires_grad]
-    gradient_norm = torch.nn.utils.clip_grad_norm_(parameters, cfg["gradient_clip"], error_if_nonfinite=True)
-    optimizer.step()
+    gradient_norm = torch.nn.utils.clip_grad_norm_(parameters,
+        float("inf") if backward_only else cfg["gradient_clip"], error_if_nonfinite=True)
+    if not backward_only:
+        optimizer.step()
     values["total"] = sum(values[key] for key in ("image", "mask", "boundary", "bending", "outside", "constraint", "distillation"))
     values["total"] += values.get("synthetic_correspondence", 0.)
     values["total"] += values.get("temporal_deformation", 0.)
+    if paired is not None:
+        values["total"] += values["paired_warp"]
     result = dict(loss=values, gradient_norm=float(gradient_norm), frames=len(images), solver=solver)
     if correspondence is not None:
         result["synthetic_correspondence"] = correspondence
+    if paired is not None:
+        result["paired_warp"] = paired
     if deformation is not None:
         result["temporal_deformation"] = deformation
     return result
@@ -234,6 +256,15 @@ def initialize_sequence_from_checkpoint(model, path, info):
     saved = torch.load(path, map_location="cpu", weights_only=False)
     if saved["config"] != previous["config"] or saved["backbone_sha256"] != info["backbone_sha256"]:
         raise ValueError("Warm-start checkpoint does not match its run metadata")
+    if info["config"].get("paired_warp", "none") != "none":
+        # 共同起点必须独立从公开骨干训练。形状相同的参数也可能采用不同的匹配算法。
+        allowed = {"run_dir", "epochs", "lora_learning_rate", "head_learning_rate",
+                   "warm_start_checkpoint", "paired_warp", "paired_warp_settings", "paired_warp_weight"}
+        base, current = previous["config"], info["config"]
+        if (previous.get("initialization") or previous.get("pretrained_initialization")
+                or base.get("paired_warp", "none") != "none"
+                or any(base.get(key) != current.get(key) for key in (base.keys() | current.keys()) - allowed)):
+            raise ValueError("Paired warp requires an unaugmented common start with identical model and data")
     progress = saved["progress"]
     count = len(info["train_records"])
     if (progress["epoch"] < 1 or saved["epoch"] != progress["epoch"]
@@ -344,6 +375,21 @@ def initialize_pretrained_sequence(model, path, info):
         optimizer="reset", sample_order="reset", sample_seed=info["config"].get("data_seed", info["config"]["seed"]))
 
 
+def configure_paired_warp(cfg):
+    mode, weight = cfg.get("paired_warp", "none"), cfg.get("paired_warp_weight", 0.)
+    if mode not in ("none", *WARP_MODES) or not math.isfinite(weight) or weight < 0 or (mode == "none") != (weight == 0):
+        raise ValueError("Paired warp requires a known mode and positive finite weight, or none and zero")
+    if mode == "none":
+        return
+    if (not cfg.get("warm_start_checkpoint") or cfg.get("pretrained_checkpoint")
+            or cfg["variant"] != "P0" or cfg["temporal_head"] != "none"
+            or cfg.get("refinement_context", "ed") != "ed"
+            or cfg.get("training_image_range", "full_cycle") != "full_cycle"
+            or cfg.get("synthetic_correspondence_weight", 0.) != 0):
+        raise ValueError("Paired warp requires full-cycle ED pairwise P0 warm-start without synthetic supervision")
+    cfg["paired_warp_settings"] = dict(PAIRED_WARP)
+
+
 def run_sequence(cfg, args):
     from .evaluate_motion import evaluate_sequence
     from .train_motion import atomic_checkpoint, learning_rate_multiplier
@@ -364,6 +410,7 @@ def run_sequence(cfg, args):
         cfg["pretrained_checkpoint"] = str((ROOT/args.pretrained_checkpoint).resolve())
     if cfg.get("warm_start_checkpoint") and cfg.get("pretrained_checkpoint"):
         raise ValueError("Warm-start and cross-dataset pretrained initialization are mutually exclusive")
+    configure_paired_warp(cfg)
     if cfg["temporal_head"] == "none" and (cfg["temporal_sampling"] != "fixed" or "temporal_learning_rate" in cfg):
         raise ValueError("Temporal sampling/learning-rate options require a temporal head")
     if args.pairwise_aux_weight is not None:
@@ -476,6 +523,9 @@ def run_sequence(cfg, args):
     manifest = json.loads((root/"manifest.json").read_text())
     if manifest["schema"] != 2:
         raise ValueError("Whole-cycle training requires the separately prepared schema2 data")
+    if cfg.get("paired_warp", "none") != "none" and (
+            train.mask_count != 5 or manifest["provenance"]["config"]["mask_selection"] != "ED_systolemid_ES_diastolemid_ED2"):
+        raise ValueError("Paired warp requires the fixed five-mask myocardial cycle")
     endpoint_weight = cfg.get("endpoint_geometry_weight")
     if endpoint_weight is not None:
         if not math.isfinite(endpoint_weight) or not 0 <= endpoint_weight <= 1:
@@ -502,6 +552,11 @@ def run_sequence(cfg, args):
             model, cfg["warm_start_checkpoint"], info)
     if cfg.get("pretrained_checkpoint"):
         info["pretrained_initialization"] = initialize_pretrained_sequence(model, cfg["pretrained_checkpoint"], info)
+    # 必须在恢复学生断点前复制父模型。深拷贝不消耗随机流，也不把教师参数加入优化器。
+    teacher = None
+    if cfg.get("paired_warp", "none") != "none":
+        teacher = copy.deepcopy(model).eval().requires_grad_(False)
+        info["paired_teacher_sha256"] = info["initialization"]["checkpoint_sha256"]
     shared_digest, initial_digest = hashlib.sha256(), hashlib.sha256()
     for name, parameter in sorted(model.named_parameters()):
         if parameter.requires_grad:
@@ -614,7 +669,8 @@ def run_sequence(cfg, args):
             began = time.monotonic()
             learning_rates = [group["lr"] for group in optimizer.param_groups]
             result = sequence_update(model, sample, cfg, optimizer, loss_fn, device, observations[sample["id"]],
-                                     update_index=parent.get("parent_updates", 0)+state["global_step"]+1)
+                                     update_index=parent.get("parent_updates", 0)+state["global_step"]+1,
+                                     teacher=teacher)
             scheduler.step()
             state["training_seconds"] += time.monotonic()-began
             state["global_step"] += 1

@@ -320,6 +320,14 @@ def _validate_comparison(left, right, label_position_comparison=False, label_bud
             # 旧结果没有新增指纹时保留原普通配对接口；显式选帧比较必须有完整身份。
             if field in a and field in b and a[field] != b[field]:
                 raise ValueError(f"Paired statistics require identical {field}")
+        # 方向分解另排除了切线不可用的位置。即使两组视频、时间戳与点数相同，也需核对这些位置。
+        if "directional_support" in a or "directional_support" in b:
+            if "directional_support" not in a or "directional_support" not in b:
+                raise ValueError("Missing directional_support in paired results")
+            supports = [{k: v for k, v in row["directional_support"].items()
+                         if not (changed_labels and k.startswith("unlabeled/"))} for row in (a, b)]
+            if supports[0] != supports[1]:
+                raise ValueError("Paired statistics require identical directional_support")
         if changed_labels:
             for video in (a, b):
                 identity = video["evaluation_identity"]
@@ -360,6 +368,9 @@ def paired_intervals(left, right, seed=0, replicates=5000, *, label_position_com
             results[name][metric] = dict(difference=float(difference.mean()),
                 ci95=np.quantile(bootstrap, [.025, .975]).tolist())
     result = dict(direction="right_minus_left", exams=len(exams), seed=seed, replicates=replicates, strata=results)
+    if "directional" in left and "directional" in right:
+        result["directional"] = paired_intervals(left["directional"], right["directional"], seed, replicates,
+            label_position_comparison=label_position_comparison, label_budget_comparison=label_budget_comparison)
     if label_position_comparison:
         result.update(label_position_comparison=True, skipped_strata=skipped)
     if label_budget_comparison:
