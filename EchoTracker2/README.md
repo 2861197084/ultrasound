@@ -59,17 +59,6 @@ out="outputs/echoxflow_cycle3_seed${seed}_new"
 - 主评测仅输入起始帧的中层查询点，保存 `main_tracks/main_point_indices`。空间注意力依赖查询集合，五层诊断另行推理并保存 `tracks/point_indices`。排除查询帧，缺失参考不插值，越界预测照常计分。
 - 整周期、收缩期、舒张期及未标注帧分别计算毫米 EPE 和 SDR@2/3/4（≤）。共同 256 尺度用物理误差乘 `256/视野边长`，原生像素误差乘 `256/255`。L1 δ 用 1/2/4，L2 δ 用 1/2/4/8/16，均严格小于阈值并以 0–1 表示。MTE 先对每点取时间中位数再平均。先汇总视频，再对检查等权，支持 5,000 次检查级配对重采样。
 
-### 三解剖点
-
-共同副表仅纳入 ED 到 ES 有十个真实帧的 155/58/63 段视频。把同种子公开 DINOv2 版 SemiEchoTracker 的预测文件独立复制到本运行的 `inputs/`，使用 ED 检测作为初值。例示验证命令如下。
-
-```bash
-.venv/bin/python -B echoxflow.py evaluate --config "$out/config.json" --split validation --model finetuned \
-  --landmark-initialization "$out/inputs/semiecho_val_predictions.npz"
-```
-
-按病例、帧号和时间戳核对，只读取 `pred[:,0]` 及坐标转换用于初始化。全部帧、端点和中间帧的 MRE、SDR 与共同尺度指标见 `common_detector_landmarks/`。计时只含追踪器。
-
 ### Synthetic CAMUS
 
 [evaluate_synthetic.py](evaluate_synthetic.py) 核对原始 MAT 大小及 SHA-256，默认加载上述 `checkpoints/best.pth`。冻结权重后，在未参与本项目训练和选模的 98 对仿真上分别评测。

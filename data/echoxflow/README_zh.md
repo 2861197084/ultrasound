@@ -44,6 +44,6 @@ echoxflow/
 
 ## 项目数据准备入口
 
-官方固定版本源码及独立数据环境分别保存在 EchoTracker2、SemiEchoTracker 项目内。具体环境安装与缓存准备命令见 [EchoTracker2 说明](/root/ultrasound/EchoTracker2/README.md)和 [SemiEchoTracker 说明](/root/ultrasound/SemiEchoTracker/README.md)。原始数据读取、数组校验与派生缓存生成由各项目入口执行。
+各模型独立读取原始数据、校验数组并生成派生缓存。环境、数据准备入口及训练条件见[项目目录](../../README.md#方法与项目目录)。
 
 来源：[官方数据](https://huggingface.co/datasets/Ahus-AIM/EchoXFlow/tree/d907c536cae16750b9e46f269a27befd4979ebdd) · [官方工具](https://github.com/Ahus-AIM/EchoXFlow/tree/b782e0a4e3dbaadf3c88fa572710bf4254d86143)。

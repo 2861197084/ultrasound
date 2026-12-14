@@ -210,8 +210,8 @@ def evaluate_echoxflow(model, manifest, label, raw=False, split="test"):
         if cycle_mode:
             measured = cycle_point_metrics(pixels_to_physical(tracks.numpy(), record["grid"], size),
                 references[:, ids], valid[:, ids], np.asarray(record["wall_layers"])[ids],
-                record["es_index"], record.get("comparison_frame_indices", record["mask_frame_indices"]),
-                record["grid"]["side_m"], include_displacement="comparison_frame_indices" in record)
+                record["es_index"], record["comparison_frame_indices"],
+                record["grid"]["side_m"], include_displacement=True)
         else:
             measured = echo_point_metrics(tracks.numpy(), references[:, ids], valid[:, ids],
                                           queries[:, 0], record["grid"], size)
@@ -338,53 +338,22 @@ def aggregate_cycle_records(rows):
             "query_points": sum(row["query_points"] for row in rows)}
 
 
-def landmark_initializations(path):
-    """读取共同检测器输出，只将 ED 预测转换为查询点；不读取参考坐标。"""
-    with np.load(path, allow_pickle=False) as data:
-        ids = data["patient_name"].astype(str)
-        prediction, transforms = data["pred"], data["input_to_mm"]
-        frames, times = data["frame_indices"], data["timestamps_seconds"]
-    if (len(set(ids)) != len(ids) or prediction.shape != (len(ids),10,3,2)
-            or transforms.shape != (len(ids),3,3) or frames.shape != (len(ids),10)
-            or times.shape != (len(ids),10) or not np.isfinite(prediction).all()):
-        raise ValueError("Invalid common detector prediction artifact")
-    query_m = (np.einsum("nij,nkj->nki",transforms[:,:2,:2],prediction[:,0]) + transforms[:,None,:2,2])/1000
-    return {sid: dict(query_m=query_m[i], raw_frames=frames[i], timestamps=times[i]) for i,sid in enumerate(ids)}
-
-
 @torch.inference_mode()
-def benchmark_echoxflow(model, manifest, split, initialization=None):
+def benchmark_echoxflow(model, manifest, split):
     """独立计时：CPU 原生输入到 CPU 预测；前三视频预热，完整划分三遍。"""
-    from pathlib import Path
     import time
     import zarr
     from .echoxflow import physical_to_pixels
     records = sorted((r for r in manifest["records"] if r["split"] == split), key=lambda r: r["id"])
-    initial = None
-    if initialization is not None:
-        initialization = Path(initialization).resolve()
-        if not initialization.is_relative_to(ROOT):
-            raise ValueError("Use an independent local copy of detector predictions")
-        initial = landmark_initializations(initialization)
-        if set(initial) != {r["id"] for r in records}:
-            raise ValueError("Detector predictions must cover the exact split")
     size = model.config["eval_size"]
     model.eval()
 
     def prepare(record):
         group = zarr.open_group(str(runtime.RUN / record["cache"]), mode="r")
         frames = group["frames"][:]
-        if initial is None:
-            valid = group["reference_valid"][:]
-            ids = np.flatnonzero(valid[0] & valid[1:].any(0) & (np.asarray(record["wall_layers"]) == 2))
-            xy = group["reference_points_m"][:][0, ids]
-        else:
-            selected = group["landmark_frames"][:]
-            supplied = initial[record["id"]]
-            if (not np.array_equal(selected + record["first_video_frame"], supplied["raw_frames"])
-                    or not np.allclose(group["timestamps"][:][selected], supplied["timestamps"], atol=1e-7, rtol=0)):
-                raise ValueError("Detector and tracker frames differ")
-            frames, xy = frames[selected], supplied["query_m"]
+        valid = group["reference_valid"][:]
+        ids = np.flatnonzero(valid[0] & valid[1:].any(0) & (np.asarray(record["wall_layers"]) == 2))
+        xy = group["reference_points_m"][:][0, ids]
         queries = np.column_stack((np.zeros(len(xy)), physical_to_pixels(xy, record["grid"], size))).astype(np.float32)
         video = torch.from_numpy(frames).unsqueeze(1).expand(-1, 3, -1, -1).float() / 255
         return video, torch.from_numpy(queries)
@@ -416,7 +385,7 @@ def benchmark_echoxflow(model, manifest, split, initialization=None):
     for row in rows:
         row["mean_seconds"] = float(np.mean(row["seconds"]))
     props = torch.cuda.get_device_properties(0)
-    result = dict(split=split, task="landmarks" if initial else "cycle_midwall", repeats=3,
+    result = dict(split=split, task="cycle_midwall", repeats=3,
         warmup_ids=[r["id"] for r in records[:3]], videos=rows, batch_size=1,
         timing="prepared CPU native input to CPU prediction; includes transfers/features/tracking; excludes disk and metrics",
         ait_seconds=float(np.mean([r["mean_seconds"] for r in rows])),
@@ -427,87 +396,9 @@ def benchmark_echoxflow(model, manifest, split, initialization=None):
         eval_size=size, precision="native BF16 autocast / FP32 coordinates", eval_chunk_size=model.config.get("eval_chunk_size", 1),
         checkpoint_sha256=file_sha(runtime.RUN/"echoxflow/best.pt"),
         manifest_sha256=file_sha(runtime.RUN/"echoxflow_manifest.json"),
-        initialization_sha256=file_sha(initialization) if initial else None,
         source_sha256={p.name:file_sha(p) for p in (ROOT/"m2p_lab").glob("*.py")})
     destination = runtime.RUN/"evaluation"/"benchmark"/split
     atomic_json(destination/(result["task"]+".json"), result)
-    return result
-
-
-def landmark_point_metrics(prediction_m, reference_m, side_m=None):
-    difference = np.asarray(prediction_m)-np.asarray(reference_m)
-    error = np.linalg.norm(difference,axis=-1)*1000
-    if error.ndim not in (2,3) or error.shape[-2:] != (10,3) or not np.isfinite(error).all():
-        raise ValueError("Three-landmark evaluation requires finite [10,3,2] tracks")
-    distances = {}
-    if side_m is not None:
-        scale = np.asarray(side_m)
-        if np.any(scale <= 0) or not np.isfinite(scale).all():
-            raise ValueError("Physical side must be positive and finite")
-        canonical = difference*256/(scale[..., None, None, None] if scale.ndim else scale)
-        distances = dict(l1=np.abs(canonical).sum(-1), l2=np.linalg.norm(canonical, axis=-1))
-    def summarize(times, points):
-        values = error[..., times, :][..., points]
-        result = dict(mre_mm=float(values.mean()), std_mm=float(values.std(ddof=0)),
-            sdr_percent={f"{x}mm":float((values<=x).mean()*100) for x in (2,3,4)})
-        for norm, distance in distances.items():
-            selected = distance[..., times, :][..., points]
-            thresholds = (1,2,4) if norm == "l1" else (1,2,4,8,16)
-            for threshold in thresholds:
-                result[f"{norm}_delta_{threshold}"] = float((selected < threshold).mean())
-            result[f"{norm}_delta_avg"] = float(np.mean([result[f"{norm}_delta_{t}"] for t in thresholds]))
-            result[f"{norm}_mte"] = float(np.median(selected, axis=-2).mean())
-        return result
-    return dict(all_frames=summarize(slice(None), slice(None)), endpoint=summarize([0,-1], slice(None)),
-                middle=summarize(slice(1,-1), slice(None)),
-                per_point={str(i):summarize(slice(None), slice(i,i+1)) for i in range(3)}), error
-
-
-@torch.inference_mode()
-def evaluate_landmarks(model, manifest, initialization, split="test"):
-    """共同检测器初始化 + M2P；副表不使用真实初始点。"""
-    from pathlib import Path
-    import zarr
-    from .echoxflow import physical_to_pixels, pixels_to_physical
-    path = Path(initialization).resolve()
-    if not path.is_relative_to(ROOT):
-        raise ValueError("Copy the common detector artifact into this project's own inputs first")
-    initial = landmark_initializations(path)
-    destination = runtime.RUN / "evaluation" / ("landmarks_" + split)
-    destination.mkdir(parents=True, exist_ok=True)
-    size = model.config["eval_size"]
-    rows, all_pred, all_ref, all_ids, used, sides = [], [], [], [], set(), []
-    for record in manifest["records"]:
-        if record["split"] != split:
-            continue
-        group = zarr.open_group(str(runtime.RUN / record["cache"]), mode="r")
-        if "landmark_frames" not in group:
-            continue
-        sid = record["id"]
-        selected = group["landmark_frames"][:]
-        supplied = initial[sid]
-        raw_frames = selected + record["first_video_frame"]
-        if not np.array_equal(raw_frames, supplied["raw_frames"]) or not np.allclose(group["timestamps"][:][selected], supplied["timestamps"], atol=1e-7, rtol=0):
-            raise ValueError(f"Common detector and tracker used different actual frames: {sid}")
-        query = np.column_stack((np.zeros(3), physical_to_pixels(supplied["query_m"],record["grid"],size))).astype(np.float32)
-        video = torch.from_numpy(group["frames"][:][selected]).unsqueeze(1).expand(-1,3,-1,-1).float()/255
-        prediction, confidence = model.track(video,torch.from_numpy(query),chunk_size=model.config.get("eval_chunk_size",1))
-        prediction_m = pixels_to_physical(prediction.numpy(),record["grid"],size)
-        reference_m = group["landmark_reference_m"][:]
-        metrics, errors = landmark_point_metrics(prediction_m,reference_m,record["grid"]["side_m"])
-        rows.append(dict(id=sid,exam_id=record["exam_id"],**metrics))
-        all_pred.append(prediction_m);all_ref.append(reference_m);all_ids.append(sid);used.add(sid)
-        sides.append(record["grid"]["side_m"])
-    if used != set(initial):
-        raise ValueError("Common detector artifact must cover the exact three-landmark split")
-    measured, error = landmark_point_metrics(np.stack(all_pred),np.stack(all_ref),np.asarray(sides))
-    result = dict(model="共同检测器初始化＋M2P-DINOv2-B/14", split=split,
-        initialization_sha256=file_sha(path), initialization_source="SemiEchoTracker public DINOv2 detector",
-        checkpoint_sha256=file_sha(runtime.RUN / "echoxflow/best.pt"), data_fingerprint=manifest["fingerprint"],
-        **measured, sequences=rows)
-    np.savez_compressed(destination / "predictions.npz", ids=np.asarray(all_ids), tracks_m=np.stack(all_pred),
-                        reference_m=np.stack(all_ref), error_mm=error)
-    atomic_json(destination / "metrics.json",result)
     return result
 
 

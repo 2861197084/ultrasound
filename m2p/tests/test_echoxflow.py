@@ -19,9 +19,9 @@ def test_validation_evaluation_never_opens_test_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "RUN", tmp_path)
     monkeypatch.setattr(evaluation, "evaluation_fingerprint", lambda model, raw: {})
     monkeypatch.setattr(evaluation, "guard_disk", lambda cfg: None)
-    arrays = dict(frames=np.zeros((3, 3, 3), np.uint8),
-                  reference_points_m=np.full((3, 1, 2), .02, np.float32),
-                  reference_valid=np.ones((3, 1), bool), timestamps=np.arange(3))
+    arrays = dict(frames=np.zeros((7, 3, 3), np.uint8),
+                  reference_points_m=np.full((7, 1, 2), .02, np.float32),
+                  reference_valid=np.ones((7, 1), bool), timestamps=np.arange(7))
     opened = []
 
     def open_group(path, mode):
@@ -35,10 +35,11 @@ def test_validation_evaluation_never_opens_test_cache(tmp_path, monkeypatch):
         config = dict(eval_size=3, cycle_protocol="common_cycle")
 
         def track(self, video, queries, **kwargs):
-            return queries[None, :, 1:].expand(3, -1, -1).clone(), torch.ones((3, 1))
+            return queries[None, :, 1:].expand(7, -1, -1).clone(), torch.ones((7, 1))
 
     common = dict(exam_id="exam", view="4ch", grid=dict(origin_m=[0., 0.], side_m=.256),
-                  wall_layers=[2], es_index=1, mask_frame_indices=[0, 1, 2], first_video_frame=0, frames=3)
+                  wall_layers=[2], es_index=3, mask_frame_indices=list(range(7)),
+                  comparison_frame_indices=[0, 1, 3, 4, 6], first_video_frame=0, frames=7)
     manifest = dict(fingerprint="data", reference_kind="software", records=[
         dict(**common, id=split, split=split, cache=split + ".zarr") for split in ("test", "validation")])
     result = evaluation.evaluate_echoxflow(Model(), manifest, "best", split="validation")
@@ -69,17 +70,18 @@ def test_physical_square_roundtrip_and_sector_visibility():
 
 
 def test_mask_pair_dataset_requires_no_reference_trajectories(tmp_path):
-    cfg = runtime.load_config(runtime.ROOT / "configs/m2p_echoxflow_a4c.json")
+    cfg = runtime.load_config(runtime.ROOT / "configs/m2p_echoxflow_cycle_all_masks.json")
     group = zarr.open_group(str(tmp_path / "video.zarr"), mode="w")
     images = np.zeros((2, 448, 448), np.uint8)
     images[:, 50:380, 60:370] = 150
     masks = images > 0
     group.create_dataset("frames", data=images, chunks=(1, 448, 448))
     group.create_dataset("masks", data=masks, chunks=(1, 448, 448))
-    records = [dict(id="a4c", cache="video.zarr", train_indices=[0, 1])]
+    records = [dict(id="a4c", cache="video.zarr", train_indices=[0, 1], mask_frame_indices=[0, 1])]
     dataset = EchoXFlowPairs(records, cfg, validation=True, run_dir=tmp_path)
     a, b = dataset[0], dataset[0]
-    assert set(a) == {"image0", "image1", "mask0", "mask1", "distance0", "distance1", "queries", "record_id"}
+    assert set(a) == {"image0", "image1", "mask0", "mask1", "distance0", "distance1", "queries", "record_id", "pair_frame_indices"}
+    assert sorted(a["pair_frame_indices"]) == [0, 1]
     assert a["queries"].shape == (12, 12, 2)
     assert all(torch.equal(a[key], b[key]) for key in a if torch.is_tensor(a[key]))
     xy = a["queries"].long()
@@ -170,28 +172,22 @@ def test_cycle_metrics_use_physical_units_both_norms_and_temporal_median():
     assert result["epe_mm"] > 100  # valid off-image predictions remain in error
 
 
-def test_cycle_pair_reader_only_has_three_fixed_masks(tmp_path,monkeypatch):
-    cfg = runtime.load_config(runtime.ROOT / "configs/m2p_echoxflow_cycle3.json")
-    group = zarr.open_group(str(tmp_path/"video.zarr"),mode="w")
-    group.create_dataset("frames",data=np.broadcast_to(np.arange(5,dtype=np.uint8)[:,None,None],(5,8,8)))
-    masks = np.zeros((3,8,8),np.uint8)
-    for slot,frame in enumerate([0,2,4]):
-        masks[slot,frame,0] = 1
-    group.create_dataset("masks",data=masks)
-    def inspect_pair(a,b,ma,mb,*args,**kwargs):
-        values = [a.getpixel((0,0))[0],b.getpixel((0,0))[0]]
-        assert all(v in [0,2,4] for v in values) and values[0] != values[1]
-        assert ma[values[0],0] and mb[values[1],0]
-        return dict(indices=values)
-    monkeypatch.setattr(echoxflow,"prepare_pair",inspect_pair)
-    ds = EchoXFlowPairs([dict(id="cycle",cache="video.zarr",train_indices=[0,2,4],mask_frame_indices=[0,2,4])],cfg,run_dir=tmp_path)
-    for index in range(12):
-        ds[index]
+def test_cycle_reader_rejects_incomplete_or_misaligned_masks(tmp_path):
+    cfg = runtime.load_config(runtime.ROOT / "configs/m2p_echoxflow_cycle_all_masks.json")
+    record = dict(id="clip", cache="video.zarr", train_indices=[0, 1, 2, 3], mask_frame_indices=[0, 1, 2, 3])
+    with pytest.raises(ValueError, match="all_available"):
+        EchoXFlowPairs([record], {**cfg, "cycle_mask_policy": "subset"})
+    with pytest.raises(ValueError, match="every distinct"):
+        EchoXFlowPairs([{**record, "train_indices": [0, 2, 3]}], cfg)
+    group = zarr.open_group(str(tmp_path / "video.zarr"), mode="w")
+    group.create_dataset("frames", data=np.zeros((4, 8, 8), np.uint8))
+    group.create_dataset("masks", data=np.zeros((3, 8, 8), np.uint8))
+    with pytest.raises(ValueError, match="Cached masks"):
+        EchoXFlowPairs([record], cfg, run_dir=tmp_path)[0]
 
 
 def test_all_mask_pairs_and_five_evaluation_positions_are_independent(tmp_path, monkeypatch):
-    cfg = runtime.load_config(runtime.ROOT / "configs/m2p_echoxflow_cycle3_shared_masks.json")
-    cfg["cycle_mask_policy"] = "all_available"
+    cfg = runtime.load_config(runtime.ROOT / "configs/m2p_echoxflow_cycle_all_masks.json")
     group = zarr.open_group(str(tmp_path / "video.zarr"), mode="w")
     group.create_dataset("frames", data=np.broadcast_to(np.arange(7, dtype=np.uint8)[:, None, None], (7, 8, 8)))
     masks = np.zeros((7, 8, 8), np.uint8)

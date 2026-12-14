@@ -175,7 +175,7 @@ def evaluate(model, dataset, destination):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=ROOT / "configs/m2p_echoxflow_cycle3_shared_masks.json")
+    parser.add_argument("--config", type=Path, default=ROOT / "configs/m2p_echoxflow_cycle_all_masks.json")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--variant", choices=("clean", "artifact"), required=True)
     parser.add_argument("--raw-root", type=Path, default=ROOT.parent / "data/synthetic_camus")

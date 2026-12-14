@@ -109,7 +109,7 @@ run=runs/cycle5_refine2_seed0_new
 - 公共尺度将方形物理视野映射到 256，原生像素误差乘 `256/447`。L1 δ 用 1/2/4，L2 δ 用 1/2/4/8/16，均严格小于阈值。MTE 先取每点时间中位数再平均，SDR 用小于等于 2/3/4 毫米。无真实遮挡标注时不报 AJ/OA。
 - `--complete-metrics` 增加每视频参考位移最高四分位组、形变和 5,000 次检查级重采样区间。EchoXFlow 另有 `proposal.directional`，按各层当前参考轮廓的局部切线分解误差，排除无效邻点。`proposal.deformation` 记录纵向与径向材料边的相对长度变化、峰值、时间二阶差分和运动幅度。
 - 配对时加 `--compare <另一评测JSON>`，差值为本次减另一次。两边都有方向指标时，`comparison.directional` 给出配对区间。同一标注方案用 `unlabeled/interior`。跨预算时两边都加 `--common-label-roots <三张根> <五张根>`，配对时再加 `--label-budget-comparison`。跨 A/B/C 位置时列全三个根，配对用 `--label-position-comparison`。跨方案用排除标注并集的 `common_unlabeled/*`。
-- 三点副表单独用 `--landmark-initialization <本项目内的检测预测副本>`，只用同种子检测器的 ED 初值，在 ED 到 ES 的十个真实帧上评价。计时另用 `--benchmark`，预热三段后全划分三遍，计入设备传输，不含磁盘读取与指标计算。两项均不与 `--complete-metrics` 合用。
+- 计时另用 `--benchmark`，预热三段后全划分三遍，计入设备传输，排除磁盘读取与指标计算。不能与 `--complete-metrics` 合用。
 - [Synthetic CAMUS](maskecho/synthetic_camus.py) 用 `--external-synthetic clean` 或 `artifact` 分别输出。98 个病例各两版，五层各 36 点，时间按提供序列归一化，末帧不视为 ED₂。只有训练未使用相关仿真和真实来源病例时，才作独立外测。
 
 ## 6. 可选的多源预训练
@@ -172,7 +172,7 @@ base=runs/hmcqu_myocardium_seed0_new
 
 | 三张标注及早期诊断 | 报告 |
 | --- | --- |
-| 基础及选帧 | [P0 多种子](runs/cycle3_p0_seed0/experiment_report.md) · [取帧位置和图像范围](runs/cycle3_p0_systolemid_full_seed0/experiment_report.md) · [三点定位](runs/cycle3_p0_seed0/landmarks_validation/experiment_report.md) |
+| 基础及选帧 | [P0 多种子](runs/cycle3_p0_seed0/experiment_report.md) · [取帧位置和图像范围](runs/cycle3_p0_systolemid_full_seed0/experiment_report.md) |
 | 时序 | [P1](runs/cycle3_p1_seed0/experiment_report.md) · [帧对辅助](runs/cycle3_p1_pair_aux_seed0/experiment_report.md) · [续训与时序采样](runs/cycle3_p0_extend_seed0/experiment_report.md) · [时间连接](runs/cycle3_p1_seed0/calibration_time_ablation/experiment_report.md) |
 | 细化 | [两次细化](runs/cycle3_p0_refine2_warm_seed0/experiment_report.md) · [细尺度](runs/cycle3_p0_refine2_fine_warm_seed0/experiment_report.md) · [相邻帧](runs/cycle3_p0_refine2_adjmatch_warm_seed0/experiment_report.md) |
 | P2–P4 | [直接约束](runs/cycle3_p2_no_gru_seed0/experiment_report.md) · [强度匹配](runs/cycle3_p2_warm_scaled_t0_refine2_seed0/experiment_report.md) · [分块和联合求解](runs/cycle3_p4_no_gru_seed0/experiment_report.md) · [锚点传播](runs/cycle3_p4_warm_interp_t0_refine2_seed0/experiment_report.md) · [固定提议四格](runs/cycle3_p0_seed0/calibration_factorial_initial/experiment_report.md) |

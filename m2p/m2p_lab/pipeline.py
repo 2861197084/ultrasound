@@ -67,7 +67,7 @@ def load_best(model, name="natural"):
     return saved
 
 
-def run(config_path=None, stage="all", resume_best=False, landmark_initialization=None, split="test", overrides=None, resume_last=False,
+def run(config_path=None, stage="all", resume_best=False, split="test", overrides=None, resume_last=False,
         benchmark=False, checkpoint_only=False):
     if stage not in ("all", "prepare", "train", "evaluate"):
         raise ValueError(f"Unknown stage: {stage}")
@@ -75,8 +75,6 @@ def run(config_path=None, stage="all", resume_best=False, landmark_initializatio
         raise ValueError("Choose one recovery mode")
     if stage in ("evaluate", "prepare") and (resume_best or resume_last):
         raise ValueError("Recovery applies only to training")
-    if landmark_initialization is not None and stage != "evaluate":
-        raise ValueError("Common-detector initialization applies only to evaluation")
     if (benchmark or checkpoint_only) and stage != "evaluate":
         raise ValueError("Benchmark/checkpoint-only modes require --stage evaluate")
     config_path = Path(config_path or ROOT / "configs/m2p_v2b14.json").resolve()
@@ -111,8 +109,6 @@ def run(config_path=None, stage="all", resume_best=False, landmark_initializatio
             command.append("--resume-last")
         for key,value in (overrides or {}).items():
             command.extend(["--"+key.replace("_","-"),str(value)])
-        if landmark_initialization is not None:
-            command.extend(["--landmark-initialization",str(landmark_initialization)])
         if stage in ("all", "evaluate"):
             command.extend(["--split", split])
         if benchmark:
@@ -121,8 +117,7 @@ def run(config_path=None, stage="all", resume_best=False, landmark_initializatio
             command.append("--checkpoint-only")
         execution = out
         if stage == "evaluate":
-            task = "landmarks" if landmark_initialization else "cycle"
-            execution = out/"evaluation"/"execution"/split/(task + ("_benchmark" if benchmark else ""))
+            execution = out/"evaluation"/"execution"/split/("cycle_benchmark" if benchmark else "cycle")
             execution.mkdir(parents=True, exist_ok=True)
             snapshot_source(sorted((ROOT/"m2p_lab").glob("*.py")), execution/"source_code.tar.gz")
         atomic_json(execution / "process.json", dict(pid=os.getpid(), command=shlex.join(command), gpu=cfg.get("gpu", 1),
@@ -175,15 +170,7 @@ def run(config_path=None, stage="all", resume_best=False, landmark_initializatio
                     raise ValueError("Benchmark requires the common cycle cohort")
                 from .evaluation import benchmark_echoxflow
                 load_best(model, name)
-                benchmark_echoxflow(model, manifest, split, landmark_initialization)
-                return
-            if landmark_initialization is not None:
-                if not cfg.get("cycle_protocol"):
-                    raise ValueError("Three-landmark comparison requires the common cycle cohort")
-                from .evaluation import evaluate_landmarks
-                load_best(model,name)
-                evaluate_landmarks(model,manifest,landmark_initialization,split)
-                status("complete",requested_stage="landmark_evaluation")
+                benchmark_echoxflow(model, manifest, split)
                 return
             if checkpoint_only:
                 if name != "echoxflow":
@@ -274,7 +261,6 @@ if __name__ == "__main__":
     parser.add_argument("--resume-best", action="store_true", help="Continue best adapter weights with a fresh optimizer; not an exact resume")
     parser.add_argument("--resume-last", action="store_true", help="Restore optimizer, early stopping, sampler and RNG state")
     parser.add_argument("--progress", choices=("bar", "log"))
-    parser.add_argument("--landmark-initialization",type=Path,help="Local copy of common SemiEchoTracker predictions.npz")
     parser.add_argument("--split",choices=("validation","test"),default="test")
     parser.add_argument("--seed",type=int)
     parser.add_argument("--gpu",type=int)
@@ -283,5 +269,6 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint-only",action="store_true",help="Evaluate the fixed best checkpoint without an additional raw-DINO baseline")
     arguments = parser.parse_args()
     overrides={key:getattr(arguments,key) for key in ("seed","gpu","run_dir","progress") if getattr(arguments,key) is not None}
-    run(arguments.config, arguments.stage, arguments.resume_best, arguments.landmark_initialization, arguments.split,overrides, arguments.resume_last,
-        arguments.benchmark, arguments.checkpoint_only)
+    run(arguments.config, arguments.stage, resume_best=arguments.resume_best, split=arguments.split,
+        overrides=overrides, resume_last=arguments.resume_last, benchmark=arguments.benchmark,
+        checkpoint_only=arguments.checkpoint_only)

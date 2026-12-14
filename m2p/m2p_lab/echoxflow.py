@@ -10,7 +10,6 @@ import numpy as np
 from numcodecs import Blosc
 from PIL import Image, ImageDraw
 from scipy.ndimage import map_coordinates
-import torch
 from torch.utils.data import Dataset
 import zarr
 
@@ -108,28 +107,6 @@ def myocardium_mask(points_px, size, sector, *, exclude_cavity=True):
         ImageDraw.Draw(endo).polygon([tuple(point) for point in grid[:, 0]], fill=1)
         mask &= ~np.asarray(endo)
     return mask
-
-
-def cycle_landmark_selection(points, contour_times, video_times, phase):
-    """与三点原生协议相同：10 个真实 ED→ES 帧，固定 ED 解剖代理索引。"""
-    ed, es = phase["video_indices"][:2]
-    if es - ed + 1 < 10:
-        return None
-    frames = np.rint(np.linspace(ed, es, 10)).astype(np.int64)
-    distances = np.abs(video_times[frames, None] - contour_times[None, :])
-    refs = distances.argmin(1)
-    refs[[0,-1]] = phase["contour_indices"][:2]
-    tolerance = float(np.median(np.diff(contour_times)) * .5 + 1e-6)
-    if np.any(np.abs(video_times[frames] - contour_times[refs]) > tolerance):
-        raise ValueError("Three-landmark timestamp alignment failed")
-    endo = points[phase["contour_indices"][0],::5]
-    bases = [0,len(endo)-1]
-    apex = int(np.argmax(np.linalg.norm(endo - endo[bases].mean(0), axis=-1)))
-    bases.sort(key=lambda p: float(endo[p,0]))
-    if apex in bases:
-        raise ValueError("Apex proxy overlaps a basal endpoint")
-    ids = np.asarray([apex,*bases],np.int64) * 5
-    return frames, points[refs][:,ids], ids
 
 
 def verify_array(values, metadata):
@@ -265,23 +242,24 @@ def cycle_comparison_frames(frame_indices, contour_indices, phase, video_times):
     return selected
 
 
+def validate_cycle_policy(cfg):
+    if cfg.get("cycle_protocol"):
+        if cfg.get("cycle_mask_policy") != "all_available":
+            raise ValueError("Cycle training requires all_available masks")
+        if cfg.get("cycle_mask_rasterizer") != "wall_strips_union":
+            raise ValueError("Cycle training requires the wall_strips_union rasterizer")
+    elif "cycle_mask_policy" in cfg or "cycle_mask_rasterizer" in cfg:
+        raise ValueError("Cycle mask settings require the fixed cycle protocol")
+
+
 def prepare_echoxflow(cfg, *, frozen=False):
+    validate_cycle_policy(cfg)
     root, candidates, exclusions, source_identity = index_candidates(cfg)
     preprocessing = {key: cfg[key] for key in ("eval_size", "train_size", "groups", "points_per_group")}
-    rasterizer = cfg.get("cycle_mask_rasterizer", "wall_strips_minus_cavity")
-    if rasterizer not in ("wall_strips_union", "wall_strips_minus_cavity"):
-        raise ValueError("Unknown cycle mask rasterizer")
-    if "cycle_mask_rasterizer" in cfg:
-        if not cfg.get("cycle_protocol"):
-            raise ValueError("cycle_mask_rasterizer requires the fixed cycle protocol")
-        preprocessing["cycle_mask_rasterizer"] = rasterizer
-    mask_policy = cfg.get("cycle_mask_policy", "anchors3")
-    if mask_policy not in ("anchors3", "all_available"):
-        raise ValueError("Unknown cycle mask policy")
-    if "cycle_mask_policy" in cfg:
-        if not cfg.get("cycle_protocol"):
-            raise ValueError("cycle_mask_policy requires the fixed cycle protocol")
-        preprocessing["cycle_mask_policy"] = mask_policy
+    cycle_mode = bool(cfg.get("cycle_protocol"))
+    if cycle_mode:
+        preprocessing.update(cycle_mask_rasterizer=cfg["cycle_mask_rasterizer"],
+                             cycle_mask_policy=cfg["cycle_mask_policy"])
     identity = dict(source=source_identity, preprocessing=preprocessing, source_code_sha256=file_sha(Path(__file__)))
     fingerprint = digest(identity)
     path = runtime.RUN / "echoxflow_manifest.json"
@@ -305,7 +283,6 @@ def prepare_echoxflow(cfg, *, frozen=False):
         event("echoxflow_cache_reused", **existing["counts"])
         return existing
     size, minimum = cfg["eval_size"], cfg["groups"] * cfg["points_per_group"]
-    cycle_mode = bool(cfg.get("cycle_protocol"))
     records = []
     cache = runtime.RUN / "cache"
     cache.mkdir(parents=True, exist_ok=True)
@@ -334,7 +311,7 @@ def prepare_echoxflow(cfg, *, frozen=False):
         length = last - first + 1
         point_count = points.shape[1] if cycle_mode else points.shape[1] // 5
         anchor_frames = candidate["cycle_phase"]["video_indices"] if cycle_mode else None
-        mask_frames = (list(candidate["frame_indices"]) if mask_policy == "all_available" else anchor_frames) if cycle_mode else None
+        mask_frames = list(candidate["frame_indices"]) if cycle_mode else None
         mask_offsets = {frame: i for i, frame in enumerate(mask_frames)} if cycle_mode else None
         guard_disk(cfg, length * size * size * 2)
         maps, sector = scan_coordinates(candidate["grid"], size, frames.shape[1:])
@@ -355,7 +332,7 @@ def prepare_echoxflow(cfg, *, frozen=False):
             contour = points[annotated[original]]
             if not cycle_mode or original in mask_offsets:
                 mask = myocardium_mask(physical_to_pixels(contour, candidate["grid"], size), size, sector,
-                                       exclude_cavity=not (cycle_mode and rasterizer == "wall_strips_union"))
+                                       exclude_cavity=not cycle_mode)
                 masks[mask_offsets[original] if cycle_mode else local] = mask.astype(np.uint8)
                 train_mask = np.asarray(Image.fromarray(mask).resize((cfg["train_size"],) * 2, Image.Resampling.NEAREST))
                 if train_mask.sum() >= minimum and train_mask[7::14, 7::14].any():
@@ -369,28 +346,19 @@ def prepare_echoxflow(cfg, *, frozen=False):
         group.create_dataset("reference_points_m", data=references, compressor=compressor)
         group.create_dataset("reference_valid", data=reference_valid, compressor=compressor)
         group.create_dataset("sector", data=sector, compressor=compressor)
-        if cycle_mode:
-            landmark = cycle_landmark_selection(points, sg["timestamps/4ch_contour"][:],
-                vg[candidate["video_timestamps_path"]][:], candidate["cycle_phase"])
-            if landmark is not None:
-                landmark_frames, landmark_reference, landmark_ids = landmark
-                group.create_dataset("landmark_frames", data=landmark_frames-first, compressor=compressor)
-                group.create_dataset("landmark_reference_m", data=landmark_reference, compressor=compressor)
-                group.create_dataset("landmark_point_indices", data=landmark_ids, compressor=compressor)
         record = {key: candidate[key] for key in ("id", "exam_id", "view", "fold", "split", "link_id", "grid", "alignment")}
         record.update(cache=str(destination.relative_to(runtime.RUN)), frames=length, first_video_frame=first,
                       train_indices=train_indices, small_mask_video_frames=small_masks, reference_points=point_count,
                       valid_reference_positions=int(reference_valid.sum()), video_sha256=candidate["frame_metadata"]["arrays/data_sha256"])
         if cycle_mode:
             if len(train_indices) != len(mask_frames):
-                raise ValueError(f"Selected {mask_policy} masks are not all trainable for {candidate['id']}: {small_masks}")
+                raise ValueError(f"Selected cycle masks are not all trainable for {candidate['id']}: {small_masks}")
             record.update(mask_frame_indices=[f - first for f in mask_frames], es_index=anchor_frames[1] - first,
                           wall_layers=(np.arange(point_count) % 5).tolist(), query_frame=0)
-            if mask_policy == "all_available":
-                comparison = cycle_comparison_frames(candidate["frame_indices"], candidate["contour_indices"],
-                    candidate["cycle_phase"], vg[candidate["video_timestamps_path"]][:])
-                record.update(phase_anchor_indices=[f - first for f in anchor_frames],
-                              comparison_frame_indices=[f - first for f in comparison])
+            comparison = cycle_comparison_frames(candidate["frame_indices"], candidate["contour_indices"],
+                candidate["cycle_phase"], vg[candidate["video_timestamps_path"]][:])
+            record.update(phase_anchor_indices=[f - first for f in anchor_frames],
+                          comparison_frame_indices=[f - first for f in comparison])
         if len(train_indices) < 2 or not (reference_valid.sum(0) >= 2).any():
             record["excluded_reason"] = "insufficient_valid_masks_or_reference_positions"
             exclusions.append(dict(link_id=candidate["link_id"], reason=record["excluded_reason"]))
@@ -415,6 +383,13 @@ class EchoXFlowPairs(Dataset):
     def __init__(self, records, cfg, validation=False, run_dir=None):
         if not records:
             raise ValueError("No EchoXFlow pair records")
+        validate_cycle_policy(cfg)
+        if cfg.get("cycle_protocol"):
+            for record in records:
+                indices = record["mask_frame_indices"]
+                if (len(indices) < 2 or indices != sorted(set(indices))
+                        or record["train_indices"] != indices):
+                    raise ValueError("Training must sample every distinct annotated cycle frame")
         self.records, self.cfg, self.validation = records, cfg, validation
         self.run_dir = Path(run_dir or runtime.RUN)
 
@@ -431,8 +406,6 @@ class EchoXFlowPairs(Dataset):
         # Deliberately never read reference_points_m/reference_valid here.
         images = [Image.fromarray(group["frames"][int(i)]).convert("RGB") for i in indices]
         if self.cfg.get("cycle_protocol"):
-            if self.cfg.get("cycle_mask_policy", "anchors3") == "anchors3" and (len(record["train_indices"]) != 3 or group["masks"].shape[0] != 3):
-                raise ValueError("Cycle training must expose exactly three fixed masks")
             if group["masks"].shape[0] != len(record["mask_frame_indices"]):
                 raise ValueError("Cached masks do not match their frame indices")
             masks = [group["masks"][record["mask_frame_indices"].index(int(i))].astype(bool) for i in indices]
@@ -440,6 +413,6 @@ class EchoXFlowPairs(Dataset):
             masks = [group["masks"][int(i)].astype(bool) for i in indices]
         pair = prepare_pair(*images, *masks, self.cfg, rng, augment=not self.validation)
         pair["record_id"] = record["id"]
-        if self.cfg.get("cycle_mask_policy") == "all_available":
+        if self.cfg.get("cycle_protocol"):
             pair["pair_frame_indices"] = np.asarray(indices, dtype=np.int64)
         return pair
