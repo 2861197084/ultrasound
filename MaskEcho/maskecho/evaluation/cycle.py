@@ -20,11 +20,11 @@ from maskecho.evaluation.metrics import (
 )
 from maskecho.evaluation.statistics import aggregate_videos, factorial_interaction, paired_intervals
 from maskecho.geometry.calibration import constraint_inputs
-from maskecho.geometry.grid import jacobian_determinant, track_points
+from maskecho.geometry.grid import jacobian_determinant, track_sequence
 from maskecho.geometry.observations import wall_observation
 from maskecho.geometry.trajectory import TrajectoryCorrector
 from maskecho.losses.motion import dense_mapping, image_coordinates, sample_image
-from maskecho.utils.progress import Progress
+from maskecho.utils.progress import ExamMean, Progress
 
 
 def cycle_metrics(
@@ -160,6 +160,39 @@ def common_unlabeled_frames(sample, reference, label_datasets):
 
 
 @torch.no_grad()
+def patch_stage_metrics(stages, reference, sample):
+    """用同一批中层起点检查各阶段剩余误差。阈值针对插值后的点，不代表网格的匹配置信度。"""
+    frames = reference["frame_indices"].astype(int)
+    origin = int(np.flatnonzero(frames == 0)[0])
+    layer = reference["wall_layer"]
+    middle = (layer == 2) & reference["in_sector"][origin].astype(bool)
+    valid = reference["in_sector"][:, middle].astype(bool) & (frames > 0)[:, None]
+    truth = reference["points_mm"][:, middle]
+    q4, _ = displacement_quartile(truth, valid, layer[middle], origin)
+    transform = sample["pixel_to_mm"]
+    strata = {}
+    for stage, grids in stages.items():
+        queries = torch.as_tensor(reference["points_px"][origin, middle], device=grids.device).float()
+        points = track_sequence(grids.float(), queries, sample["images"].shape[-1]).cpu().numpy()[frames]
+        if not np.isfinite(points).all():
+            raise ValueError(f"Invalid patch prediction at {stage}")
+        axis_error = np.abs(points - reference["points_px"][:, middle]).max(-1)
+        epe = np.linalg.norm(points @ transform[:2, :2].T + transform[:2, 2] - truth, axis=-1)
+        for group, mask in (("full", valid), ("displacement_q4", q4), ("remaining", valid & ~q4)):
+            strata[f"{stage}/{group}"] = (
+                dict(
+                    positions=int(mask.sum()),
+                    epe_mm=float(epe[mask].mean()),
+                    outside_6px=float((axis_error[mask] > 6).mean()),
+                    outside_12px=float((axis_error[mask] > 12).mean()),
+                )
+                if mask.any()
+                else None
+            )
+    return dict(id=sample["id"], exam_id=sample["exam_id"], strata=strata)
+
+
+@torch.no_grad()
 def evaluate_sequence(
     model,
     dataset,
@@ -228,16 +261,25 @@ def evaluate_sequence(
         tuple(f"{name}_mask_diagnostic" for name, *_ in calibration_modes) if calibration_diagnostic else ()
     )
     videos, diagnostics, solver = {mode: [] for mode in modes}, {mode: [] for mode in modes}, []
+    inspect_patch = (
+        complete_metrics and split == "validation" and cfg.get("temporal_head") == "patch_correlation"
+    )
+    patch_rows = []
     if output_dir is not None:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
     desc = progress_desc or f"{'Calibrate' if calibration_diagnostic else 'Evaluate'} {split}"
-    with Progress(len(dataset), desc, mode=progress, interval=progress_interval) as display:
+    running = ExamMean()
+    with Progress(len(dataset), desc, mode=progress, interval=progress_interval, multiline=True) as display:
         for sample_number, sample in enumerate(dataset, 1):
             reference = references[index[sample["id"]]]
             common = common_unlabeled_frames(sample, reference, label_datasets) if label_datasets else None
             source = int(np.flatnonzero(reference["frame_indices"] == 0)[0])
             queries = torch.as_tensor(reference["points_px"][source], device=device).float()
+            main = (reference["wall_layer"] == 2) & reference["in_sector"][source].astype(bool)
+            if not main.any():
+                raise ValueError(f"No valid initial midwall queries: {sample['id']}")
+            mid = torch.as_tensor(main, device=device)
             images = torch.as_tensor(sample["images"], device=device).float() / 255
             sector = torch.as_tensor(sample["sector_mask"], device=device)[None, None]
             times = torch.as_tensor(sample["timestamps"], device=device)
@@ -248,10 +290,23 @@ def evaluate_sequence(
                     times,
                     encode_chunk_size=cfg["encode_chunk_size"],
                     return_features=calibration_diagnostic,
+                    return_components=inspect_patch,
                 )
             grids = output["grids"].float()
             if len(grids) != len(images) or not torch.isfinite(grids).all() or grids[0].count_nonzero():
                 raise ValueError("Invalid full-cycle prediction")
+            if inspect_patch:
+                stages = dict(pairwise=output["pairwise_grids"])
+                if cfg.get("patch_pyramid"):
+                    stages["coarse"] = output["patch_coarse_grids"]
+                if "network_grids" in output:
+                    stages["network"] = output["network_grids"]
+                if "texture_grids" in output:
+                    stages["texture"] = output["texture_grids"]
+                if "forward_grids" in output:
+                    stages["forward"] = output["forward_grids"]
+                stages["final"] = grids
+                patch_rows.append(patch_stage_metrics(stages, reference, sample))
             outputs = dict(identity=torch.zeros_like(grids), proposal=grids)
             if calibration_diagnostic:
                 observations = [wall_observation(m[0], sample["sector_mask"]) for m in sample["masks"]]
@@ -295,7 +350,11 @@ def evaluate_sequence(
             ed_mask = torch.as_tensor(sample["masks"][0, 0], device=device)
             coordinates = image_coordinates(images.shape[-1], device)
             for mode, current in outputs.items():
-                predicted = torch.stack([track_points(grid, queries) for grid in current]).cpu().numpy()
+                # 位移场仅由图像生成。中层起点单独插值，其他层只用于诊断。
+                tracks = queries.new_empty((len(current), len(queries), 2))
+                tracks[:, mid] = track_sequence(current, queries[mid])
+                tracks[:, ~mid] = track_sequence(current, queries[~mid])
+                predicted = tracks.cpu().numpy()
                 predictions[mode] = predicted
                 videos[mode].append(
                     cycle_metrics(
@@ -336,6 +395,7 @@ def evaluate_sequence(
                     output_dir / f"{sample['id']}.npz",
                     **{f"{mode}_points": value for mode, value in predictions.items()},
                     proposal_grids=grids.cpu().numpy(),
+                    main_point_indices=np.flatnonzero(main),
                     timestamps=sample["timestamps"],
                     raw_frame_indices=sample["raw_frame_indices"],
                     pixel_to_mm=sample["pixel_to_mm"],
@@ -352,7 +412,7 @@ def evaluate_sequence(
                     ),
                     flush=True,
                 )
-            display.update()
+            display.update(**running.midwall(videos["proposal"][-1]))
         result = {
             mode: aggregate_videos(rows, bootstrap_replicates=5000 if complete_metrics else 0)
             for mode, rows in videos.items()
@@ -374,6 +434,8 @@ def evaluate_sequence(
             diagnostics=diagnostics,
             solver=solver,
         )
+        if inspect_patch:
+            result["patch_stages"] = aggregate_videos(patch_rows, bootstrap_replicates=5000)
         if complete_metrics:
             result["metric_protocol"]["displacement_q4"] = (
                 "per_video_valid_midwall_reference_displacement_ge_75th_percentile"

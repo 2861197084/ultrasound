@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from maskecho.geometry.grid import (
+    combine_directions,
     control_coordinates,
 )
 from maskecho.models.matching import MotionProposal
@@ -14,7 +15,7 @@ from maskecho.models.refinement import (
     LocalRefinement,
     ReliabilityAggregation,
 )
-from maskecho.models.temporal import BidirectionalTemporalHead
+from maskecho.models.temporal import BidirectionalTemporalHead, PatchCorrelationHead
 
 torch.set_num_threads(2)
 
@@ -93,6 +94,182 @@ class _AdjacentProposal(_LocalRefinementProposal):
 
 
 class MatchingTests(unittest.TestCase):
+    def test_bidirectional_rebases_affine_motion_and_does_not_close_the_cycle(self):
+        origin = control_coordinates(torch.empty(7, 7), 97).movedim(-1, 0)
+        factors = torch.tensor([1.0, 0.95, 0.9])[:, None, None, None]
+        direct = (factors - 1) * (origin - 48)
+        reverse = (factors.flip(0) / factors[-1:] - 1) * (origin - 48)
+        # 有意把正向位移减半。逆向位移变换到首帧后应仍为未缩小的正解。
+        actual = combine_directions(0.5 * direct, reverse, 97)
+        torch.testing.assert_close(actual, 0.75 * direct, atol=1e-5, rtol=0)
+        self.assertFalse(actual[0].any())
+        self.assertGreater(actual[-1].abs().max(), 0)
+        missing = combine_directions(direct, reverse, 97, torch.zeros(97, 97))
+        torch.testing.assert_close(missing, direct)
+
+    def test_bidirectional_reuses_encodings_and_does_not_change_forward_motion(self):
+        model = _TemporalSamplingProposal().eval()
+        model.cfg.update(motion_fit=dict(mode="texture", anchor=0.001, temporal=0.25, spatial=0.08))
+        video = model.video()
+        times = torch.tensor([0.0, 0.1, 0.4])
+        forward = model.forward_sequence(video, timestamps=times)
+        model.cfg["motion_bidirectional"] = True
+        with patch.object(model, "encode", wraps=model.encode) as encoder:
+            result = model.forward_sequence(video, timestamps=times, return_components=True)
+        self.assertEqual(encoder.call_count, len(video))
+        torch.testing.assert_close(result["forward_grids"], forward["grids"], atol=0, rtol=0)
+        self.assertFalse(result["grids"][0].any())
+        self.assertTrue(result["grids"].isfinite().all())
+
+    def test_texture_wall_support_is_predicted_from_first_image_alone(self):
+        model = _TemporalSamplingProposal().eval()
+        model.cfg.update(
+            motion_fit=dict(mode="texture", anchor=0.0012, temporal=0.25, spatial=0.08),
+            motion_wall_checkpoint="unit",
+        )
+        seen = []
+
+        class Wall(torch.nn.Module):
+            def predict(self, video, sector):
+                seen.append(video)
+                return dict(probability=sector.float())
+
+        model.wall_model = Wall()
+        video = model.video()
+        outputs = model.forward_sequence(video, return_components=True)
+        self.assertEqual(len(seen), 1)
+        torch.testing.assert_close(seen[0], video[:1])
+        self.assertFalse(outputs["grids"][0].any())
+        self.assertTrue(torch.isfinite(outputs["grids"]).all())
+
+    def test_frame_batch_shares_source_and_keeps_remainder_and_gradients(self):
+        torch.manual_seed(41)
+        model = _AdjacentProposal()
+        model.cfg["activation_checkpointing"] = True
+        video = _TemporalSamplingProposal.video()[[0, 1, 2, 1]]
+        support = torch.ones(448, 448)
+        support[:32] = 0
+        parameters = [model.local_features, model.refinement.decoder[-1].weight]
+        original = model.forward_sequence(video, support)["grids"]
+        grads = torch.autograd.grad(original.square().mean(), parameters)
+        model.cfg["train_frame_batch"] = 2
+        batched = model.forward_sequence(video, support)["grids"]
+        torch.testing.assert_close(batched, original, rtol=1e-5, atol=1e-5)
+        for actual, expected in zip(torch.autograd.grad(batched.square().mean(), parameters), grads):
+            torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-5)
+        model.eval()
+        torch.testing.assert_close(model.forward_sequence(video, support)["grids"], original, atol=0, rtol=0)
+
+    def test_patch_pyramid_remeasures_at_corrected_positions_and_shares_gradients(self):
+        torch.manual_seed(12)
+        head = PatchCorrelationHead(hidden_channels=8, pyramid=True)
+        image = torch.rand(1, 448, 448)
+        video = torch.stack([image, image.roll(12, dims=-1)])
+        nodes = torch.tensor([[[200.0, 180.0]]])
+        grids = torch.zeros(2, 2, 1, 1, requires_grad=True)
+        scores = head.correlations(video, nodes, grids, None, scale=2)[1, :49, 0, 0]
+        self.assertEqual(int(scores.argmax()), 3 * 7 + 6)
+        # 固定输出每尺度四个像素，粗层先移 8 px，细层应在新中心右侧 4 px 看到峰。
+        with torch.no_grad():
+            head.output.bias[0] = 6 * torch.atanh(torch.tensor(4 / 6))
+        residual, fine, centers = head.refine(video, nodes, grids, None, torch.zeros_like(grids))
+        torch.testing.assert_close(centers[1, :, 0, 0], torch.tensor([8.0, 0.0]))
+        self.assertFalse(centers[0].any())
+        self.assertFalse(fine.requires_grad)
+        self.assertEqual(int(fine[1, :49, 0, 0].argmax()), 3 * 7 + 5)
+        self.assertEqual(float(fine[0, -6, 0, 0]), 0)
+        torch.testing.assert_close(residual[1, :, 0, 0], torch.tensor([12.0, 0.0]))
+        gradient = torch.autograd.grad(residual[1, 0].sum(), head.output.bias)[0]
+        torch.testing.assert_close(gradient, torch.tensor([3 * (1 - (4 / 6) ** 2), 0.0]))
+
+    def test_patch_smoothing_preserves_translation_and_respects_missing_support(self):
+        delta = torch.full((2, 2, 3, 3), 3.0)
+        support = torch.ones_like(delta[:, :1], dtype=torch.bool)
+        support[0, :, 0, 0] = False
+        support[1] = False
+        delta[0, :, 0, 0] = -6
+        smooth = PatchCorrelationHead.smooth_residual(delta, support)
+        torch.testing.assert_close(smooth, delta * support)
+        delta[0, :, 1, 1] = 6
+        smooth = PatchCorrelationHead.smooth_residual(delta, support)
+        self.assertTrue(3 < smooth[0, 0, 1, 1] < 6)
+        self.assertFalse(smooth[1].any())
+        self.assertFalse(smooth[0, :, 0, 0].any())
+
+    def test_patch_pyramid_masks_coarse_filter_and_keeps_initial_identity(self):
+        head = PatchCorrelationHead(hidden_channels=8, pyramid=True, smoothing=True)
+        nodes = torch.tensor([[[70.0, 80.0], [150.0, 160.0]]])
+        grids = torch.zeros(2, 2, 1, 2)
+        video = torch.rand(2, 1, 448, 448)
+        sector = torch.ones(448, 448)
+        sector[81, 71] = 0
+        coarse = head.correlations(video, nodes, grids, sector, scale=2)
+        self.assertFalse(coarse[..., 0].any())
+        self.assertTrue(coarse[..., 1].any())
+        self.assertFalse(head.refine(video, nodes, grids, sector, grids)[0].any())
+        with torch.no_grad():
+            head.output.bias.fill_(100)
+        delta, _, _ = head.refine(video, nodes, grids, sector, grids)
+        self.assertTrue((delta.abs() <= 18).all())
+        self.assertGreater(float(delta[1, 0, 0, 1].detach()), 6)
+        self.assertFalse(head.refine(video.fill_(0.5), nodes, grids, sector, grids)[0].any())
+
+    def test_patch_correlations_follow_known_motion_and_mask_missing_neighbors(self):
+        torch.manual_seed(4)
+        head = PatchCorrelationHead(hidden_channels=8)
+        image = torch.rand(1, 448, 448)
+        video = torch.stack([image.roll((-2 * i, 4 * i), dims=(-2, -1)) for i in range(6)])
+        nodes = torch.tensor([[[100.0, 80.0], [200.0, 170.0]]])
+        grids = torch.zeros(6, 2, 1, 2)
+        costs = head.correlations(video, nodes, grids, None).reshape(6, 2, 3, 49, 2)
+        scores, valid = costs[:, 0], costs[:, 1]
+        self.assertFalse(valid[0, 1].any())
+        self.assertFalse(valid[-1, 2].any())
+        # 查上一帧到当前帧的 (+4, -2) 和下一帧到当前帧的 (-4, +2)。
+        self.assertTrue((scores[1:, 1].argmax(1) == 2 * 7 + 5).all())
+        self.assertTrue((scores[:-1, 2].argmax(1) == 4 * 7 + 1).all())
+        grids[:] = torch.arange(6)[:, None, None, None] * torch.tensor([4, -2])[None, :, None, None]
+        aligned = head.correlations(video, nodes, grids, None).reshape(6, 2, 3, 49, 2)
+        torch.testing.assert_close(aligned[:, 0, 0, 24], torch.ones(6, 2))
+        self.assertTrue((aligned[:, 0, 0].argmax(1) == 24).all())
+
+    def test_patch_head_cannot_move_nodes_without_image_support(self):
+        head = PatchCorrelationHead(hidden_channels=8)
+        with torch.no_grad():
+            head.output.bias.fill_(20)
+        nodes = torch.tensor([[[0.0, 0.0], [90.0, 90.0], [200.0, 150.0]]])
+        grids = torch.zeros(2, 2, 1, 3)
+        video = torch.rand(2, 1, 448, 448)
+        sector = torch.ones(448, 448)
+        sector[90, 90] = 0
+        delta = head(head.inputs(video, nodes, grids, sector, grids))
+        self.assertFalse(delta[..., :2].any())
+        self.assertTrue((delta[..., 2] > 0).all())
+        self.assertTrue((delta.abs() <= 6).all())
+        video.fill_(0.5)
+        self.assertFalse(head(head.inputs(video, nodes, grids, sector, grids)).any())
+
+    def test_patch_branch_starts_at_pairwise_prediction_and_learns_without_moving_query(self):
+        model = _TemporalSamplingProposal()
+        model.temporal = PatchCorrelationHead(hidden_channels=8)
+        model.cfg["temporal_sampling"] = "trajectory"
+        video = torch.rand(3, 1, 448, 448)
+        video[:, 0, 0, 0] = torch.arange(3)
+        outputs = model.forward_sequence(video, return_components=True)
+        torch.testing.assert_close(outputs["grids"], outputs["pairwise_grids"], rtol=0, atol=0)
+        self.assertFalse(outputs["temporal_inputs"].requires_grad)
+        gradients = torch.autograd.grad(
+            outputs["grids"].square().mean(), (model.shifts, model.temporal.output.weight)
+        )
+        for gradient in gradients:
+            self.assertTrue(torch.isfinite(gradient).all())
+            self.assertGreater(gradient.abs().sum().item(), 0)
+        with torch.no_grad():
+            model.temporal.output.bias.fill_(1)
+        updated = model.forward_sequence(video, return_components=True)
+        self.assertFalse(updated["grids"][0].any())
+        self.assertGreater(updated["temporal_residual"][1:].abs().max().item(), 0)
+
     def test_aggregation_preserves_shared_initialization_and_learns_all_projections(self):
         torch.manual_seed(0)
         original = LocalRefinement("moments")

@@ -13,7 +13,20 @@ from maskecho.geometry.grid import (
     control_coordinates,
     jacobian_determinant,
     observe_boundary,
+    track_sequence,
 )
+
+
+def wall_arc_loss(grids, arcs, image_size):
+    """相对弧长只提供沿壁方向的软约束，不把等弧长点当作组织真值。"""
+    if len(grids) < 2 or len(arcs) != len(grids) or arcs.ndim != 3 or arcs.shape[-1] != 2:
+        raise ValueError("Expected one myocardial arc per annotated frame")
+    delta = torch.gradient(arcs[1:], dim=1)[0]
+    if (delta.norm(dim=-1) < 1e-5).any():
+        raise ValueError("Degenerate myocardial arc tangent")
+    predicted = track_sequence(grids[1:], arcs[0], image_size)
+    error = ((predicted - arcs[1:]) * F.normalize(delta, dim=-1)).sum(-1)
+    return F.smooth_l1_loss(error, torch.zeros_like(error), beta=3.0)
 
 
 def image_coordinates(size, device, dtype=torch.float32):

@@ -1,12 +1,13 @@
 """多源采样、验证调度与中断后精确恢复。"""
 
 import copy
+import hashlib
 import io
 import json
 import random
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,6 +15,9 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+from maskecho import train
+from maskecho.data.datasets import PROTOCOL
+from maskecho.data.multisource.appearance import AppearanceDataset
 from maskecho.training import pretraining
 from maskecho.training.initialization import (
     initialize_pretrained_sequence,
@@ -24,9 +28,151 @@ from maskecho.training.sampling import (
     next_pretraining_index,
     source_sampling,
 )
+from maskecho.training.settings import configure_cycle
 from maskecho.utils.config import load_training_config
 from maskecho.utils.experiment import sha256
 from maskecho.utils.progress import Progress
+
+
+class _ImageProposal(torch.nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.shift = torch.nn.Parameter(torch.zeros(1, 2, 3, 3))
+
+    def forward_sequence(self, video, sector, encode_chunk_size):
+        return dict(grids=torch.cat([self.shift * 0] + [self.shift] * (len(video) - 1)))
+
+    def trainable_state(self):
+        return self.state_dict()
+
+    def load_trainable_state(self, state):
+        self.load_state_dict(state)
+
+
+def _unlabeled_target(target):
+    rng = np.random.default_rng(40)
+    (target / "training").mkdir(parents=True)
+    rows = []
+    for i, split in enumerate(("train", "train", "validation", "test")):
+        row = dict(
+            id=f"v{i}",
+            exam_id=f"e{i}",
+            fold=(0, 1, 3, 4)[i],
+            video_sha256=f"s{i}",
+            split=split,
+            training_file=f"training/v{i}.npz",
+            num_frames=2,
+        )
+        rows.append(row)
+        # 文件里故意没有区域、点坐标或生理标签。
+        np.savez(
+            target / row["training_file"],
+            images=rng.integers(0, 256, (2, 1, 448, 448), dtype=np.uint8),
+            raw_frame_indices=np.arange(2),
+        )
+    splits = {
+        s: hashlib.sha256(json.dumps([r["id"] for r in rows if r["split"] == s]).encode()).hexdigest()
+        for s in ("train", "validation", "test")
+    }
+    source = dict(
+        protocol_sha256=sha256(PROTOCOL),
+        config=dict(data_revision="fixture"),
+        split_ids_sha256=splits,
+    )
+    fingerprint = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+    (target / "manifest.json").write_text(
+        json.dumps(dict(schema=2, records=rows, provenance=source, fingerprint=fingerprint))
+    )
+    return fingerprint
+
+
+class ImagePretrainingTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.target = self.root / "target"
+        self.fingerprint = _unlabeled_target(self.target)
+
+    def test_subsets_use_the_same_frames_and_reject_heldout_copies(self):
+        def dataset(count):
+            return AppearanceDataset(
+                self.target, self.target, source="echoxflow", count=count, seed=0, workers=1
+            )
+
+        small, full = dataset(1), dataset(2)
+        self.assertEqual(set(small[0]), {"id", "image", "sector_mask", "frame"})
+        self.assertEqual(small.records, full.records[:1])
+        np.testing.assert_array_equal(small[0]["image"], full[0]["image"])
+        (self.target / "training/v2.npz").write_bytes((self.target / "training/v0.npz").read_bytes())
+        with self.assertRaisesRegex(ValueError, "matches EchoXFlow held-out"):
+            dataset(2)
+
+    def test_fixed_budget_and_compatible_transfer(self):
+        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+        parser = train.build_parser()
+        patch_args = ["--variant", "P1", "--temporal-head", "patch_correlation", "--patch-pyramid"]
+        args = parser.parse_args(
+            [
+                "pretrain",
+                "--config",
+                "configs/training/cycle5.json",
+                "--image-source",
+                "echoxflow",
+                "--device",
+                "cpu",
+                "--progress",
+                "off",
+                *patch_args,
+            ]
+        )
+        cfg = dict(
+            train.motion_config(args),
+            data_root="target",
+            heldout_data_root="target",
+            backbone_weights="public.pth",
+            backbone_repo="backbone",
+            run_dir="run",
+            max_steps=3,
+            warmup_steps=1,
+            cpu_threads=2,
+        )
+        root, run, fingerprint = self.root, self.root / "run", self.fingerprint
+        (root / "public.pth").write_bytes(b"public")
+        with (
+            patch.object(pretraining, "ROOT", root),
+            patch.object(pretraining, "MotionProposal", _ImageProposal),
+            patch.object(
+                pretraining,
+                "provenance",
+                side_effect=lambda cfg, files: dict(config=cfg, source_sha256={}),
+            ),
+            patch.object(pretraining, "evaluate_sequence", side_effect=AssertionError("No validation")),
+            redirect_stdout(io.StringIO()),
+        ):
+            pretraining.run_pretraining(cfg, args)
+        info = json.loads((run / "run.json").read_text())
+        chosen = json.loads((run / "selection.json").read_text())
+        self.assertEqual({r["id"] for r in info["train_records"]}, {"v0", "v1"})
+        self.assertTrue(info["image_audit"]["passed"])
+        self.assertEqual(chosen["annotation_exposures"], 0)
+        self.assertEqual((chosen["real_image_exposures"], chosen["generated_image_exposures"]), (3, 12))
+        self.assertEqual(chosen["unique_video_records"], 2)
+        cycle = parser.parse_args(["cycle", *patch_args])
+        fine = configure_cycle(train.motion_config(cycle), cycle)
+        info.update(config=fine, data_fingerprint=fingerprint)
+        model = _ImageProposal(fine)
+        path = run / "final.pt"
+        initialized = initialize_pretrained_sequence(model, path, info)
+        self.assertEqual(initialized["updates"], 3)
+        self.assertGreater(float(model.shift.detach().norm()), 0)
+        with self.assertRaisesRegex(ValueError, "target cohort"):
+            initialize_pretrained_sequence(model, path, dict(info, data_fingerprint="another_split"))
+        for change in (dict(patch_pyramid=False), dict(patch_smoothing=True)):
+            with self.assertRaisesRegex(ValueError, "architecture mismatch"):
+                initialize_pretrained_sequence(model, path, dict(info, config=dict(fine, **change)))
+        with self.assertRaisesRegex(ValueError, "completed stage and checkpoint"):
+            initialize_pretrained_sequence(model, run / "last.pt", info)
 
 
 class PretrainingTests(unittest.TestCase):
@@ -202,11 +348,8 @@ class PretrainingTests(unittest.TestCase):
 
         class TrainData:
             def __init__(self, root, split, sources):
-                self.records = [
-                    r
-                    for r in json.loads((root / "manifest.json").read_text())["records"]
-                    if r["dataset_id"] in sources
-                ]
+                self.manifest = json.loads((root / "manifest.json").read_text())
+                self.records = [r for r in self.manifest["records"] if r["dataset_id"] in sources]
 
             def __len__(self):
                 return len(self.records)
@@ -251,7 +394,7 @@ class PretrainingTests(unittest.TestCase):
                 score = [2.0, 1.0, 0.9995, 1.01, 1.02, 1.03, 1.04][step]
             return dict(proposal=dict(summary={"full/midwall": dict(epe_mm=score)}))
 
-        cfg = load_training_config("configs/training/multisource_three_sources.json")
+        cfg = load_training_config("configs/training/cycle5.json")
         cfg.update(cfg.pop("pretraining"))
         cfg.update(
             max_steps=6,
@@ -267,9 +410,21 @@ class PretrainingTests(unittest.TestCase):
             backbone_weights="public.pth",
             require_full_coverage=require_full_coverage,
         )
-        cfg["validation_schedule"].update(min_epochs=minimum, stop_patience=3, reduce_patience=2)
+        cfg.update(
+            sources=["a", "b", "c"],
+            selection_mode="validation_best",
+            learning_rate_schedule="validation_plateau",
+            validation_schedule=dict(
+                min_epochs=minimum,
+                stop_patience=3,
+                reduce_patience=2,
+                min_delta_mm=0.001,
+                factor=0.5,
+                min_lrs=[1e-6, 3e-6],
+            ),
+        )
         if selection_min_steps is not None:
-            cfg.update(selection_min_steps=selection_min_steps, sources=["camus", "hmcqu", "synthetic_camus"])
+            cfg["selection_min_steps"] = selection_min_steps
         if split_cadence:
             cfg.update(
                 max_steps=2500,
@@ -306,9 +461,7 @@ class PretrainingTests(unittest.TestCase):
                 )
             )
             sources = (
-                ["camus", "segrwma", "synthetic_camus", "echonet_dynamic", "cardiacudc"]
-                if selection_min_steps is None
-                else cfg["sources"]
+                ["a", "b", "c", "excluded_1", "excluded_2"] if selection_min_steps is None else cfg["sources"]
             )
             records = []
             for source in sources:
@@ -318,7 +471,7 @@ class PretrainingTests(unittest.TestCase):
                     dict(id=source, dataset_id=source, training_file=path.name, sha256=sha256(path))
                 )
             manifest = dict(
-                schema="multisource_sparse_masks_v2",
+                schema="test",
                 sources=sources,
                 records=records,
                 fingerprint="source",
@@ -346,7 +499,7 @@ class PretrainingTests(unittest.TestCase):
                         },
                     ),
                 ),
-                patch.object(pretraining, "MultisourceMaskDataset", TrainData),
+                patch.object(pretraining, "CamusMaskDataset", TrainData),
                 patch.object(pretraining, "SparseMaskDataset", ValidationData),
                 patch.object(pretraining, "sample_observations", return_value=[]),
                 patch.object(pretraining, "sequence_update", side_effect=update),
@@ -387,7 +540,12 @@ class PretrainingTests(unittest.TestCase):
                 interrupted, args.resume = False, True
                 # 模拟best.pt已写入而last.pt尚未提交，恢复应以last.pt中的选模快照为准。
                 (root / "resumed/best.pt").write_bytes(b"incomplete later selection")
-                pretraining.run_pretraining(dict(cfg, run_dir="resumed"), args)
+                # 恢复时改用逐行进度，选模、采样和参数仍应与关闭进度的连续训练相同。
+                args.progress = "log"
+                with redirect_stderr(io.StringIO()) as progress:
+                    pretraining.run_pretraining(dict(cfg, run_dir="resumed"), args)
+                self.assertIn("Pretrain completed", progress.getvalue())
+                self.assertIn("avg20=", progress.getvalue())
             expected = torch.load(root / "continuous/last.pt", weights_only=False)
             actual = torch.load(root / "resumed/last.pt", weights_only=False)
             for key in (

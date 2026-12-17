@@ -1,4 +1,4 @@
-"""按已知运动参考评估 Synthetic CAMUS 视频。"""
+"""用已知运动参考评估仿真视频，首帧中层查询独立于其余层。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ import torch
 
 from maskecho.evaluation.metrics import deformation_metrics, displacement_quartile, error_metrics
 from maskecho.evaluation.statistics import aggregate_videos
-from maskecho.utils.progress import Progress
+from maskecho.geometry.grid import track_sequence
+from maskecho.utils.progress import ExamMean, Progress
 
 
 @torch.no_grad()
@@ -24,26 +25,40 @@ def evaluate_external(
     progress_interval=30.0,
     complete_metrics=False,
 ):
-    """Synthetic CAMUS已知运动；完整提供序列，不假定末帧是下一ED。"""
+    """完整提供序列，仅对带收缩末期标记的数据集分期。"""
 
     began = time.monotonic()
+    running = ExamMean()
     videos = {"identity": [], "proposal": []}
     preprocessing = []
     if output_dir is not None:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
     with Progress(
-        len(dataset), f"Synthetic {dataset.variant}", mode=progress, interval=progress_interval
+        len(dataset),
+        f"Synthetic {dataset.variant}",
+        mode=progress,
+        interval=progress_interval,
+        multiline=True,
     ) as display:
         for sample in dataset:
-            query = torch.as_tensor(sample["points_px"][0], device=device).float()
+            queries = torch.as_tensor(sample["points_px"][0], device=device).float()
+            mid = (sample["wall_layer"] == 2) & sample["in_sector"][0]
+            if not mid.any():
+                raise ValueError(f"No valid midwall query: {sample['id']}")
+            main = torch.as_tensor(mid, device=device)
             output = tracker(
                 torch.as_tensor(sample["images"], device=device),
-                query,
+                queries[main],
                 torch.as_tensor(sample["sector_mask"], device=device),
                 timestamps=torch.as_tensor(sample["timestamps"], device=device),
             )
-            predicted_px = output["points"].cpu().numpy()
+            tracks = queries.new_empty((len(sample["images"]), len(queries), 2))
+            tracks[:, main] = output["points"]
+            tracks[:, ~main] = track_sequence(
+                output["initial_grids"], queries[~main], sample["images"].shape[-1]
+            )
+            predicted_px = tracks.cpu().numpy()
             transform = sample["pixel_to_mm"]
             predicted_mm = predicted_px @ transform[:2, :2].T + transform[:2, 2]
             truth = sample["points_mm"]
@@ -52,11 +67,12 @@ def evaluate_external(
             valid = sample["in_sector"] & sample["in_sector"][:1]
             valid[0] = False
             times, layers = np.arange(length), sample["wall_layer"]
-            periods = dict(
-                full=times > 0,
-                systole=(times > 0) & (times <= sample["es_index"]),
-                post_es=times > sample["es_index"],
-            )
+            periods = dict(full=times > 0)
+            if sample["es_index"] is not None:
+                periods.update(
+                    systole=(times > 0) & (times <= sample["es_index"]),
+                    post_es=times > sample["es_index"],
+                )
             groups = dict(
                 midwall=layers == 2,
                 all=np.ones_like(layers, dtype=bool),
@@ -93,18 +109,19 @@ def evaluate_external(
             preprocessing.append(dict(id=sample["id"], **sample["preprocessing"]))
             if output_dir is not None:
                 np.savez_compressed(
-                    output_dir / f"{sample['id']}.npz",
+                    output_dir / f"{sample['id'].replace('/', '__')}.npz",
                     points_mm=predicted_mm,
+                    main_point_indices=np.flatnonzero(mid),
                     timestamps=sample["timestamps"],
                     pixel_to_mm=transform,
                 )
-            display.update()
+            display.update(**running.midwall(videos["proposal"][-1]))
         return dict(
             **{
                 mode: aggregate_videos(rows, bootstrap_replicates=5000 if complete_metrics else 0)
                 for mode, rows in videos.items()
             },
-            dataset="Synthetic CAMUS",
+            dataset=dataset.name,
             variant=dataset.variant,
             evaluation_seconds=time.monotonic() - began,
             time_basis="normalized provided sequence; no measured FPS or ED2 field",

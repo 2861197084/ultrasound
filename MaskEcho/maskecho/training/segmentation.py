@@ -11,7 +11,7 @@ import torch
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from maskecho.data.datasets import ThreeMaskDataset
+from maskecho.data.datasets import SparseMaskDataset, load_echo_manifest
 from maskecho.evaluation.preview import render_validation
 from maskecho.evaluation.segmentation import validate
 from maskecho.losses.segmentation import segmentation_loss
@@ -24,15 +24,16 @@ from maskecho.utils.experiment import (
     source_files,
     write_json,
 )
+from maskecho.utils.progress import TrainingProgress
 
 
 class LabeledFrames(Dataset):
-    """只保留 ThreeMaskDataset 的三个选定图像和 mask；元数据不含轨迹。"""
+    """只保留清单指定的带区域标注帧，元数据不含轨迹。"""
 
     def __init__(self, root, split):
         if split not in ("train", "validation"):
             raise ValueError("几何训练入口只允许 train / validation")
-        source = ThreeMaskDataset(root, split)
+        source = SparseMaskDataset(root, split)
         self.frames, self.masks, self.sectors, self.metadata = [], [], [], []
         for sample in source:
             sector = torch.from_numpy(sample["sector_mask"][None])
@@ -107,6 +108,12 @@ def save_checkpoint(path, model, optimizer, scheduler, cfg, epoch, best_dice, hi
 
 def run_segmentation(args):
     cfg = json.loads((ROOT / args.config).read_text())
+    for key in ("seed", "data_root", "run_dir", "epochs"):
+        value = getattr(args, key, None)
+        if value is not None:
+            cfg[key] = value
+    if cfg["epochs"] < 1:
+        raise ValueError("Segmentation requires a positive number of epochs")
     if cfg["image_size"] != 448 or cfg["threshold"] != 0.5 or cfg["precision"] != "bfloat16":
         raise ValueError("Unsupported geometry protocol")
     device = torch.device(args.device)
@@ -117,13 +124,20 @@ def run_segmentation(args):
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
     data_root, run = ROOT / cfg["data_root"], ROOT / cfg["run_dir"]
+    manifest = load_echo_manifest(data_root)
+    count = manifest["provenance"]["config"].get("mask_count", 3)
     train, validation = LabeledFrames(data_root, "train"), LabeledFrames(data_root, "validation")
-    if len(train) != 489 or len(validation) != 192:
-        raise ValueError("Expected the fixed 163 / 64 video split, three masks each")
-    manifest = json.loads((data_root / "manifest.json").read_text())
+    for split, dataset in (("train", train), ("validation", validation)):
+        size = sum(r["split"] == split for r in manifest["records"])
+        if not size or len(dataset) != size * count:
+            raise ValueError(f"Missing segmentation annotations for {split}")
+    if {r["exam_id"] for r in train.metadata} & {r["exam_id"] for r in validation.metadata}:
+        raise ValueError("Segmentation training and validation share an exam")
     info = provenance(cfg, source_files())
     info.update(
         data_fingerprint=manifest["fingerprint"],
+        manifest_sha256=sha256(data_root / "manifest.json"),
+        masks_per_video=count,
         device=str(device),
         gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
         data_sha256={
@@ -183,68 +197,104 @@ def run_segmentation(args):
         )
         for i, ds in enumerate((train, validation))
     ]
-    for epoch in range(start_epoch, cfg["epochs"]):
-        began = time.monotonic()
-        model.train()
-        totals = np.zeros(3)
-        for batch in loaders[0]:
-            images = batch["image"].to(device).float() / 255
-            masks = batch["mask"].to(device).float()
-            sectors = batch["sector"].to(device).float()
-            images, masks, sectors = augment_batch(images, masks, sectors, cfg)
-            optimizer.zero_grad(set_to_none=True)
-            micro_size = cfg.get("micro_batch_size", cfg["batch_size"])
-            for start in range(0, len(images), micro_size):
-                end = min(start + micro_size, len(images))
-                with torch.autocast(
-                    device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
-                ):
-                    loss, bce, dice = segmentation_loss(
-                        model(images[start:end]), masks[start:end], sectors[start:end]
-                    )
-                if not torch.isfinite(loss):
-                    raise FloatingPointError(f"Nonfinite loss in epoch {epoch + 1}")
-                (loss * (end - start) / len(images)).backward()
-                totals += np.array([loss.item(), bce.item(), dice.item()]) * (end - start)
-            if not torch.stack(
-                [torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None]
-            ).all():
-                raise FloatingPointError(f"Nonfinite geometry gradient in epoch {epoch + 1}")
-            optimizer.step()
-        metrics, _ = validate(model, loaders[1], device)
-        row = dict(
-            epoch=epoch + 1,
-            loss=float(totals[0] / len(train)),
-            bce=float(totals[1] / len(train)),
-            soft_dice_loss=float(totals[2] / len(train)),
-            lr=optimizer.param_groups[0]["lr"],
-            seconds=time.monotonic() - began,
-            **metrics,
-        )
-        scheduler.step()
-        history.append(row)
-        improved = metrics["dice_exam"] > best_dice
-        best_dice = max(best_dice, metrics["dice_exam"])
-        with (run / "history.jsonl").open("a") as handle:
-            handle.write(json.dumps(row, allow_nan=False) + "\n")
-        save_checkpoint(run / "last.pt", model, optimizer, scheduler, cfg, epoch + 1, best_dice, len(history))
-        if improved:
-            # 最佳文件仅保留冻结推理所需内容，优化状态留在 last.pt。
-            torch.save(
-                dict(model=model.state_dict(), config=cfg, epoch=epoch + 1, dice_exam=best_dice),
-                run / "best.pt",
-            )
-        print(json.dumps(row), flush=True)
-        patience = cfg.get("early_stopping_patience")
-        if patience:
-            best_epoch = max(r["epoch"] for r in history if r["dice_exam"] == best_dice)
-            if epoch + 1 - best_epoch >= patience:
-                print(
-                    json.dumps(dict(early_stopped=True, epoch=epoch + 1, best_epoch=best_epoch)), flush=True
+    batches = len(loaders[0])
+    options = dict(progress=args.progress, progress_interval=args.progress_interval)
+    selected_epoch = next((r["epoch"] for r in history if r["dice_exam"] == best_dice), None)
+    with TrainingProgress(
+        cfg["epochs"] * batches,
+        "Segment",
+        initial=start_epoch * batches,
+        mode=args.progress,
+        interval=args.progress_interval,
+        metric="Dice",
+        history=history,
+        best=best_dice if history else None,
+        best_at=selected_epoch,
+    ) as display:
+        for epoch in range(start_epoch, cfg["epochs"]):
+            began = time.monotonic()
+            model.train()
+            totals = np.zeros(3)
+            for number, batch in enumerate(loaders[0], 1):
+                before = totals[0]
+                images = batch["image"].to(device).float() / 255
+                masks = batch["mask"].to(device).float()
+                sectors = batch["sector"].to(device).float()
+                images, masks, sectors = augment_batch(images, masks, sectors, cfg)
+                optimizer.zero_grad(set_to_none=True)
+                micro_size = cfg.get("micro_batch_size", cfg["batch_size"])
+                for start in range(0, len(images), micro_size):
+                    end = min(start + micro_size, len(images))
+                    with torch.autocast(
+                        device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
+                    ):
+                        loss, bce, dice = segmentation_loss(
+                            model(images[start:end]), masks[start:end], sectors[start:end]
+                        )
+                    if not torch.isfinite(loss):
+                        raise FloatingPointError(f"Nonfinite loss in epoch {epoch + 1}")
+                    (loss * (end - start) / len(images)).backward()
+                    totals += np.array([loss.item(), bce.item(), dice.item()]) * (end - start)
+                if not torch.stack(
+                    [torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None]
+                ).all():
+                    raise FloatingPointError(f"Nonfinite geometry gradient in epoch {epoch + 1}")
+                optimizer.step()
+                display.step(
+                    (totals[0] - before) / len(images),
+                    [optimizer.param_groups[0]["lr"]],
+                    epoch=f"{epoch + 1}/{cfg['epochs']}",
+                    batch=f"{number}/{batches}",
                 )
-                break
+            with display.paused():
+                metrics, _ = validate(model, loaders[1], device, **options)
+                row = dict(
+                    epoch=epoch + 1,
+                    loss=float(totals[0] / len(train)),
+                    bce=float(totals[1] / len(train)),
+                    soft_dice_loss=float(totals[2] / len(train)),
+                    lr=optimizer.param_groups[0]["lr"],
+                    seconds=time.monotonic() - began,
+                    **metrics,
+                )
+                scheduler.step()
+                history.append(row)
+                improved = metrics["dice_exam"] > best_dice
+                best_dice = max(best_dice, metrics["dice_exam"])
+                with (run / "history.jsonl").open("a") as handle:
+                    handle.write(json.dumps(row, allow_nan=False) + "\n")
+                save_checkpoint(
+                    run / "last.pt", model, optimizer, scheduler, cfg, epoch + 1, best_dice, len(history)
+                )
+                if improved:
+                    # 最佳文件仅保留冻结推理所需内容，优化状态留在 last.pt。
+                    torch.save(
+                        dict(model=model.state_dict(), config=cfg, epoch=epoch + 1, dice_exam=best_dice),
+                        run / "best.pt",
+                    )
+                    selected_epoch = epoch + 1
+                display.validation(
+                    epoch + 1,
+                    metrics["dice_exam"],
+                    best_dice,
+                    selected_epoch,
+                    improved=improved,
+                    extra=f"epoch_loss={row['loss']:.5g}",
+                )
+                if args.progress == "off":
+                    print(json.dumps(row), flush=True)
+                patience = cfg.get("early_stopping_patience")
+                if patience:
+                    best_epoch = max(r["epoch"] for r in history if r["dice_exam"] == best_dice)
+                    if epoch + 1 - best_epoch >= patience:
+                        display.complete("validation_plateau")
+                        print(
+                            json.dumps(dict(early_stopped=True, epoch=epoch + 1, best_epoch=best_epoch)),
+                            flush=True,
+                        )
+                        break
     best = GeometryPredictor.from_checkpoint(run / "best.pt", device)
-    summary, rows = validate(best, loaders[1], device, detailed=True)
+    summary, rows = validate(best, loaders[1], device, detailed=True, **options)
     summary.update(
         best_epoch=torch.load(run / "best.pt", map_location="cpu", weights_only=False)["epoch"],
         checkpoint_sha256=sha256(run / "best.pt"),
@@ -252,5 +302,5 @@ def run_segmentation(args):
         boundary_policy="空预测 Dice=0；距离为 null，距离均值只含非空预测，并单列数量",
     )
     write_json(run / "validation.json", dict(summary=summary, frames=rows))
-    render_validation(best, data_root, cfg, run, device)
+    render_validation(best, data_root, cfg, run, device, **options)
     print(json.dumps(dict(completed=True, **summary), ensure_ascii=False), flush=True)

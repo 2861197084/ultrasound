@@ -1,49 +1,33 @@
-# EchoXFlow 左心室三视图原始数据
+# EchoXFlow 左心室点追踪数据
 
-原始数据根目录：`/root/ultrasound/data/echoxflow/raw`。
-固定官方版本：`d907c536cae16750b9e46f269a27befd4979ebdd`。
+本地使用 [EchoXFlow 1.0.0](https://huggingface.co/datasets/Ahus-AIM/EchoXFlow/tree/6e2d58e5d465578306fd2d52882395705bbdadad) 的左心室标注和原始视频，目录格式为 `EchoXFlow-2`。数据提交为 `6e2d58e5d465578306fd2d52882395705bbdadad`。只下载与本项目有关的原始记录，保留其他切面和多平面视频。下表列出本项目的整周期点追踪名单。[原论文](https://arxiv.org/html/2605.05447v2)给出患者分折，本项目固定其中一组训练、验证和测试折。
 
-本地包含该版本全部左心室标注及关联视频：336 个检查、446 个标注记录、877 个视频记录，共 1,323 个 Zarr、13,085 个数组。原始 Zarr 文件合计 15.692 GB（14.614 GiB），保留完整原始视频帧、轮廓层、时间戳、ECG 和几何信息。
+| 用途 | 官方折号 | 视频数 | 检查数 |
+| --- | --- | ---: | ---: |
+| 训练 | 0、1、2 | 161 | 158 |
+| 验证 | 3 | 64 | 60 |
+| 测试 | 4 | 66 | 61 |
+| 合计 | | 291 | 279 |
 
-## 目录
+同一次检查可能含多段视频。按检查聚合时，检查数不能当作独立患者数。各模型使用其目录内的固定名单，按 `split_ids_sha256` 校验每组视频身份。文件名中的 `cycle3_protocol` 指三个时相，监督帧数由各模型配置决定。用途和监督条件见[研究设计](../../MaskEcho/research_plan.md)，基线入口见[对照索引](../../comparisons/README.md)。
 
-```text
-echoxflow/
-  raw/
-    exams/<exam_id>/<recording_id>.zarr/  原始记录，未修改
-    croissant.json                     按本地下载范围筛选的官方格式目录
-    splits.csv                         对应检查的官方五折编号
-    LICENSE                            官方许可证
-  source/
-    croissant.json                     未修改的官方完整目录
-    splits.csv                         未修改的官方完整划分
-    LICENSE                            官方许可证
-  README_zh.md                          本说明
-```
+[SemiEchoTracker](../../comparisons/SemiEchoTracker/README.md) 的标志点检测另需十个不同的收缩段视频帧。训练折有两段完整心跳的收缩段分别只有 8、9 帧，保留在整周期名单。单独准备标志点数据时记录这两项排除，训练用 159 段，验证和测试名单不变。
 
-`raw/` 可直接供官方读取工具使用。`source/` 用于确认原始来源及重新下载。
+## 一段视频怎样进入名单
 
-## 标注与视频关联
+1. **先看切面。** 按[作者的切面规则](https://github.com/Ahus-AIM/EchoXFlow/blob/e0af26af6e7b6fed17611a04966cdf18f877a23a/docs/VIEWS.md)只选单平面灰阶视频。`skip_reason` 为空、EchoPrime 首选 `A4C`，同时 EchoFine 首选以 `a4ch-` 开头。这是两套自动判断，不能当作专家复核。`seq01`、`seq02` 等只表示面板顺序。
+2. **再看有没有对应标注。** 本地 296 段同时满足两套切面判断，其中 295 段有本次检查的左室轮廓。反向从 1,162 条标注关联出发，去掉 193 条多平面关联、597 条未达四腔心共识的关联，得到 372 条。按视频内容去重时，优先保留对齐帧最多的标注，平局按标注记录、文档、面板标识的字典序选取。得到同样的 295 段候选，来自 283 次检查。
+3. **核对时间与空间。** 轮廓和视频时间戳须有限且严格递增。每条轮廓匹配最近的视频帧，容差为视频帧间隔中位数的一半加一微秒。冲突时取误差最小者，平局取较早者，关键时相优先。不为缺失位置插值。检查标注与视频的成像深度、角度和网格一致。
+4. **检查心跳是否完整。** 对心内膜面积做三帧中值滤波，以最小值近似收缩末期 ES，前后最大值近似两次舒张末期 ED₁、ED₂。两次峰值分别与相邻的心电触发核对，时间偏差不超过该心搏长度的 20%。若末峰后没有看到面积下降，还要求轮廓覆盖到下一次触发附近（容差为半个轮廓帧间隔加一微秒）。这些是统一筛选条件，不能作为临床判定标准。295 段中有 4 段的第二次舒张峰与心电触发偏差过大，予以排除。入组的 291 段中有 67 段靠末尾覆盖条件确认第二次舒张峰。
 
-| 视图 | 原始轮廓链接 | 按视频内容去重后明确配对、非空的数量 | 待解析链接 | 空轮廓链接 |
-| --- | ---: | ---: | ---: | ---: |
-| A4C (`4ch`) | 446 | 291 | 77 | 0 |
-| A2C (`2ch`) | 446 | 293 | 77 | 1 |
-| ALAX (`3ch`) | 278 | 238 | 39 | 0 |
-| 合计 | 1,170 | 822 | 193 | 1 |
+入选的 13,545 帧均有时间戳完全相同的轮廓。仍有 24 段视频的部分中层点落在成像扇区外，涉及 481,515 个中层点位置中的 2,242 个。保留这些视频。整周期追踪要求给定起点和待核对位置均在扇区内，首帧不计分。
 
-这些数量不代表独立患者数。关联由 `croissant.json` 中的 `recording_links` 提供，记录信息和数组信息分别位于 `recordings`、`arrays`。重复标注全部保留。193 条待解析链接的所有关联平面均已下载，但不能假定平面编号就是视图编号；它们和空轮廓不自动进入监督训练。
+## 原始文件与可复现读取
 
-## 读取
-
-从 `raw/croissant.json` 的 `recording_links` 取得标注和视频关联，从 `raw/splits.csv` 取得官方折号，再用 `zarr.open_group(记录路径, mode="r")` 读取对应记录。视频位于关联指定的帧数组，轮廓位于 `data/4ch_contour`、`data/2ch_contour` 或 `data/3ch_contour`，各自的时间戳位于 `timestamps/`，成像几何见记录属性中的 `recording_manifest`。
-
-轮廓和视频的帧数可能不同，训练前需按时间戳对齐。轮廓坐标单位为米，需要结合成像几何转换为图像坐标。每个沿壁位置包含 5 个壁厚方向采样点，中层索引为 `2, 7, 12, …`。这些是软件追踪产生的参考坐标；明确配对不等于逐点组织对应关系已经获得人工认证。
-
-官方工具可设置 `ECHOXFLOW_DATA_ROOT=/root/ultrasound/data/echoxflow/raw`，项目保留的官方工具版本为 `b782e0a4e3dbaadf3c88fa572710bf4254d86143`。
-
-## 项目数据准备入口
-
-各模型独立读取原始数据、校验数组并生成派生缓存。环境、数据准备入口及训练条件见[项目目录](../../README.md#方法与项目目录)。
-
-来源：[官方数据](https://huggingface.co/datasets/Ahus-AIM/EchoXFlow/tree/d907c536cae16750b9e46f269a27befd4979ebdd) · [官方工具](https://github.com/Ahus-AIM/EchoXFlow/tree/b782e0a4e3dbaadf3c88fa572710bf4254d86143)。
+- `source/` 保留发布方的完整 `croissant.json`、`splits.csv`、`view_classifier_probabilities.csv`、`package_manifest.json` 和[许可证](source/LICENSE)。完整目录的 SHA-256 应与发布清单的 `croissant_sha256` 一致。
+- `raw/` 保存本地子集的同名目录、分组表、切面表、许可证以及 `exams/<exam_id>/<recording_id>.zarr`。共 336 次检查、1,321 条记录、27,934 个数组。包括 444 条标注记录和 877 条视频记录，其中 823 条单平面、54 条三平面。
+- 重建子集时，先选 `recordings/content_types` 含 `2d_left_ventricular_strain` 的记录及其 `recording_links` 指向的 874 条视频。另保留 `exam_ab8f091fdd5f53c5` 下的 `recording_1df64cc0d4d72949`、`recording_3160c354c8f67d1b`、`recording_9e1adc62ac77586f`。这三段在正式版没有左室轮廓关联，均不入组。
+- 重建 `raw/` 元数据时，`recording_links` 按标注来源筛选，其他记录集按 `recording_id` 筛选。两张 CSV 按 `exam_id`、存在时再按 `recording_id` 筛选。保持原有行列顺序，JSON 用 UTF-8、`indent=2, ensure_ascii=False` 和一个结尾换行，CSV 用 Python `csv` 默认格式（CRLF）。三个文件的摘要须与各模型名单的 `source_files_sha256` 一致。
+- 按 `source_recording_id`、`annotation_document_id` 和 `panel_role_id` 找到标注记录的 `recording_manifest.annotations` 中对应的 `aps_contour`。从 `value.zarr_path` 与 `time.zarr_path` 读取轮廓和时间。用 `target_data` 核对目录中 `linked_frame_array_id` 与 `linked_timestamp_array_id` 的实际录像。视频的心电触发时刻由 `recording_manifest.ecg.qrs_events.times.zarr_path` 指定。
+- 数组 SHA-256 根据数据类型、形状和连续字节计算，核对 Zarr 的 `.zattrs.arrays` 及目录非空校验值。原生轮廓为米制物理坐标，已完成方向规范化。每个沿壁位置按壁厚排列五点，中层为零起始的 `2::5`。软件对应点不能直接当作真人组织身份的金标准。
+- 读取示例见[官方工具](https://github.com/Ahus-AIM/EchoXFlow/tree/e0af26af6e7b6fed17611a04966cdf18f877a23a)。可设 `ECHOXFLOW_DATA_ROOT` 指向 `raw/`。用到官方扫描转换的基线在各自目录固定[扫描转换源码](https://github.com/Ahus-AIM/EchoXFlow/tree/b782e0a4e3dbaadf3c88fa572710bf4254d86143)。

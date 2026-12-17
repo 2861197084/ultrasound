@@ -6,8 +6,10 @@ import numpy as np
 import torch
 
 from maskecho.augmentation.correspondence import (
+    IMAGE_MOTION,
     SYNTHETIC_CORRESPONDENCE,
     backward_coordinates,
+    synthetic_clip,
     synthetic_pair,
 )
 from maskecho.geometry.grid import (
@@ -24,6 +26,26 @@ from maskecho.models.refinement import (
 
 
 class CorrespondenceTests(unittest.TestCase):
+    def test_generated_tracks_follow_the_same_initial_points_in_all_frames(self):
+        size = 144
+        y, x = torch.meshgrid(torch.arange(size), torch.arange(size), indexing="ij")
+        image = ((x + 2 * y) / (3 * (size - 1)))[None, None]
+        sector = torch.ones_like(image, dtype=torch.bool)
+        sector[..., :18] = False
+        settings = dict(IMAGE_MOTION, queries=32, noise_std=0, gamma_range=[1, 1], gain_range=[1, 1])
+        seed = 71
+        video, common, tracks, error = synthetic_clip(image, sector, np.random.default_rng(seed), settings)
+        self.assertEqual(tracks.shape, (5, 32, 2))
+        self.assertLessEqual(error, settings["max_roundtrip_px"])
+        self.assertTrue((tracks[1:] - tracks[0]).abs().max() > 6)
+        self.assertFalse((video * ~common).any())
+        sampled = sample_batched_features(video, tracks[:, :, None], 1)
+        torch.testing.assert_close(sampled, sampled[:1].expand_as(sampled), rtol=0, atol=2e-5)
+        repeat = synthetic_clip(image, sector, np.random.default_rng(seed), settings)
+        torch.testing.assert_close(tracks, repeat[2], atol=0, rtol=0)
+        with self.assertRaisesRegex(ValueError, "support"):
+            synthetic_clip(image, torch.zeros_like(sector), np.random.default_rng(seed), settings)
+
     def test_synthetic_pair_has_exact_physical_correspondence_and_independent_rng(self):
         size = 128
         yy, xx = torch.meshgrid(torch.arange(size), torch.arange(size), indexing="ij")

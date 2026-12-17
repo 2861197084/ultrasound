@@ -144,8 +144,8 @@ def temporal_diagnostic(args):
         torch.cuda.set_per_process_memory_fraction(0.09, device)
     tracker = MaskEchoTracker.from_checkpoint(checkpoint, device)
     model, cfg = tracker.motion, tracker.motion.cfg
-    if not cfg.get("sequence_mode") or model.temporal is None:
-        raise ValueError("Temporal diagnosis requires a sequence checkpoint with an active temporal head")
+    if not cfg.get("sequence_mode") or cfg.get("temporal_head") != "bidirectional_gru":
+        raise ValueError("The 128-channel temporal gradient probe requires a bidirectional GRU checkpoint")
     torch.set_num_threads(cfg["cpu_threads"])
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.benchmark = False

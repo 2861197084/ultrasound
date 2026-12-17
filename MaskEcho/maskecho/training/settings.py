@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from maskecho.augmentation.correspondence import SYNTHETIC_CORRESPONDENCE
+from maskecho.augmentation.correspondence import IMAGE_MOTION, SYNTHETIC_CORRESPONDENCE
 from maskecho.augmentation.paired_warp import MODES as WARP_MODES
 from maskecho.augmentation.paired_warp import PAIRED_WARP
 from maskecho.utils.experiment import ROOT
@@ -36,11 +36,36 @@ def configure_paired_warp(cfg):
     cfg["paired_warp_settings"] = dict(PAIRED_WARP)
 
 
+def configure_temporal(cfg, args):
+    if getattr(args, "train_frame_batch", None) is not None:
+        cfg["train_frame_batch"] = args.train_frame_batch
+    batch = cfg.get("train_frame_batch", 1)
+    if type(batch) is not int or batch < 1:
+        raise ValueError("train_frame_batch must be a positive integer")
+    previous_variant = cfg["variant"]
+    cfg["variant"] = args.variant or cfg["variant"]
+    default_head = "none" if cfg["variant"] == "P0" else "bidirectional_gru"
+    if previous_variant == cfg["variant"]:
+        default_head = cfg.get("temporal_head", default_head)
+    cfg["temporal_head"] = args.temporal_head or default_head
+    patch = cfg["temporal_head"] == "patch_correlation"
+    cfg["temporal_sampling"] = getattr(args, "temporal_sampling", None) or cfg.get(
+        "temporal_sampling", "trajectory" if patch else "fixed"
+    )
+    if patch and cfg["temporal_sampling"] != "trajectory":
+        raise ValueError("Patch correlation requires trajectory sampling")
+    if patch and cfg["variant"] == "P0":
+        raise ValueError("Patch correlation requires a temporal variant such as P1")
+    for option in ("patch_pyramid", "patch_smoothing"):
+        if getattr(args, option, False):
+            cfg[option] = True
+        if not isinstance(cfg.get(option, False), bool) or (cfg.get(option) and not patch):
+            raise ValueError(f"{option} must be boolean and requires patch_correlation")
+
+
 def configure_cycle(cfg, args):
     cfg = dict(cfg)
-    cfg["variant"] = args.variant or cfg["variant"]
-    cfg["temporal_head"] = args.temporal_head or ("none" if cfg["variant"] == "P0" else "bidirectional_gru")
-    cfg["temporal_sampling"] = args.temporal_sampling or cfg.get("temporal_sampling", "fixed")
+    configure_temporal(cfg, args)
     if args.training_image_range is not None:
         cfg["training_image_range"] = args.training_image_range
     if cfg.get("training_image_range", "full_cycle") == "ed_es" and cfg["temporal_head"] != "none":
@@ -52,7 +77,7 @@ def configure_cycle(cfg, args):
     if args.pretrained_checkpoint:
         cfg["pretrained_checkpoint"] = str((ROOT / args.pretrained_checkpoint).resolve())
     if cfg.get("warm_start_checkpoint") and cfg.get("pretrained_checkpoint"):
-        raise ValueError("Warm-start and cross-dataset pretrained initialization are mutually exclusive")
+        raise ValueError("Warm-start and pretrained initialization are mutually exclusive")
     configure_paired_warp(cfg)
     if cfg["temporal_head"] == "none" and (
         cfg["temporal_sampling"] != "fixed" or "temporal_learning_rate" in cfg
@@ -71,6 +96,11 @@ def configure_cycle(cfg, args):
         cfg["image_adjacent_weight"] = args.image_adjacent_weight
     if args.endpoint_geometry_weight is not None:
         cfg["endpoint_geometry_weight"] = args.endpoint_geometry_weight
+    if getattr(args, "wall_arc_weight", None) is not None:
+        cfg["wall_arc_weight"] = args.wall_arc_weight
+    arc_weight = cfg.get("wall_arc_weight", 0.0)
+    if not math.isfinite(arc_weight) or arc_weight < 0:
+        raise ValueError("Wall arc weight must be finite and nonnegative")
     adjacent_weight = cfg.get("image_adjacent_weight", 0.0)
     if not math.isfinite(adjacent_weight) or not 0 <= adjacent_weight <= 1:
         raise ValueError("Image adjacent weight must be finite and in [0, 1]")
@@ -175,11 +205,10 @@ def configure_cycle(cfg, args):
 
 def configure_pretraining(cfg, args):
     cfg = dict(cfg)
+    configure_temporal(cfg, args)
     cfg.update(
         training_stage="multisource_pretraining",
         selection_mode=cfg.get("selection_mode", "last"),
-        variant=args.variant or cfg["variant"],
-        temporal_head=args.temporal_head or cfg["temporal_head"],
     )
     validation_driven = cfg["selection_mode"] == "validation_best"
     require_full_coverage = cfg.get("require_full_coverage", False)
@@ -201,8 +230,8 @@ def configure_pretraining(cfg, args):
     ):
         raise ValueError("Multisource pretraining starts from the public backbone; use --resume to continue")
     if (
-        cfg["variant"] != "P0"
-        or cfg["temporal_head"] != "none"
+        (cfg["variant"], cfg["temporal_head"], cfg["temporal_sampling"])
+        not in (("P0", "none", "fixed"), ("P1", "patch_correlation", "trajectory"))
         or not cfg.get("sequence_mode")
         or cfg["motion_head"] != "local_refine"
         or cfg.get("refinement_steps") not in (2, 3)
@@ -212,7 +241,7 @@ def configure_pretraining(cfg, args):
         or cfg.get("refinement_resampling", "updated") != "updated"
     ):
         raise ValueError(
-            "Multisource pretraining requires P0 with two or three stride8 ED point-refinement steps"
+            "Pretraining requires P0 or patch_correlation P1 with two or three stride8 ED point-refinement steps"
         )
     if any(
         cfg.get(key, 0.0)
@@ -223,8 +252,24 @@ def configure_pretraining(cfg, args):
             "train_correction",
         )
     ):
-        raise ValueError("Multisource pretraining only uses the mask/image and synthetic feature objectives")
-    if (
+        raise ValueError("Pretraining does not use auxiliary cycle losses or calibration")
+    if "image_source" in cfg:
+        count = cfg["image_videos"]
+        if (
+            cfg["image_source"] not in ("echonet", "echoxflow")
+            or cfg["sources"] != [cfg["image_source"]]
+            or validation_driven
+            or cfg.get("sampling_mode") != "source_quota_permutation"
+            or cfg.get("endpoint_geometry_weight") is not None
+            or cfg.get("synthetic_correspondence_weight", 0) != 0
+            or (count is not None and (type(count) is not int or not 1 <= count <= cfg["max_steps"]))
+        ):
+            raise ValueError(
+                "Image pretraining requires a single source, fixed budget covering all selected videos and no mask loss"
+            )
+        cfg["image_motion"] = dict(IMAGE_MOTION)
+        cfg.pop("loss", None)
+    elif (
         cfg.get("endpoint_geometry_weight") is not None
         or cfg.get("synthetic_correspondence_mode", "features") != "features"
         or not math.isfinite(cfg["synthetic_correspondence_weight"])
@@ -261,7 +306,7 @@ def configure_pretraining(cfg, args):
     for key in ("lora_learning_rate", "head_learning_rate"):
         if not math.isfinite(cfg[key]) or cfg[key] <= 0:
             raise ValueError("Learning rates must be finite and positive")
-    cfg["synthetic_correspondence"] = dict(SYNTHETIC_CORRESPONDENCE)
-    cfg["synthetic_correspondence_mode"] = "features"
-    cfg["temporal_sampling"] = "fixed"
+    if "image_source" not in cfg:
+        cfg["synthetic_correspondence"] = dict(SYNTHETIC_CORRESPONDENCE)
+        cfg["synthetic_correspondence_mode"] = "features"
     return cfg

@@ -38,6 +38,7 @@ def open_training_run(run, info, resume):
             raise ValueError(f"Resume mismatch: {key}")
     for key in (
         "source_sampling",
+        "audited_target_fingerprint",
         "validation",
         "validation_reference_sha256",
         "initialization",

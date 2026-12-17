@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import zarr
 
-from maskecho.data.datasets import TRAINING_FIELDS, SparseMaskDataset
+from maskecho.data.datasets import PROTOCOL, TRAINING_FIELDS, SparseMaskDataset
 from maskecho.data.phases import (
     InvalidSample,
     align_times,
@@ -35,6 +35,7 @@ from maskecho.geometry.coordinates import (
 from maskecho.utils.experiment import ROOT, module_hashes, sha256, write_json
 
 SCHEMA = 1
+SOURCE_FILES = ("croissant.json", "splits.csv", "view_classifier_probabilities.csv")
 
 
 def checked_array(root, recording, name, arrays):
@@ -54,50 +55,111 @@ def checked_array(root, recording, name, arrays):
     return values
 
 
+def is_consensus_a4c(row):
+    """仅使用官方随附的两套切面预测。seq01 等编号表示面板顺序。"""
+    return (
+        not row["skip_reason"] and row["echoprime_top1"] == "A4C" and row["echofine_top1"].startswith("a4ch-")
+    )
+
+
+def contour_paths(manifest, document, role, frame, timestamps):
+    """由文档、面板和实际录像共同确定轮廓，保留导出时已规范化的物理坐标。"""
+    annotations = [
+        a
+        for a in manifest["annotations"]
+        if a["kind"] == "aps_contour" and a["target"]["semantic_id"] == role
+    ]
+    if manifest["annotation_document_id"] != document or len(annotations) != 1:
+        raise ValueError(f"Ambiguous contour for {document}/{role}")
+    annotation = annotations[0]
+    expected = {
+        "recording_id": frame["arrays/recording_id"],
+        "recording_zarr_path": frame["arrays/recording_zarr_path"],
+        "array_path": frame["arrays/array_path"],
+        "timestamps_array_path": timestamps["arrays/array_path"],
+    }
+    if any(annotation["target_data"].get(k) != v for k, v in expected.items()):
+        raise ValueError(f"Contour targets a different frame or timestamp array: {document}/{role}")
+    if annotation["links"]["point_correspondence"] != "same_sample_index":
+        raise ValueError(f"Undefined point correspondence for {document}/{role}")
+    return annotation["value"]["zarr_path"], annotation["time"]["zarr_path"]
+
+
 def index_sources(cfg):
-    raw = Path(cfg["raw_root"])
-    catalog = json.loads((raw / "croissant.json").read_text())
-    if cfg["data_revision"] not in catalog["description"]:
-        raise ValueError("Configured data revision not present in source metadata")
+    raw = ROOT / cfg["raw_root"]
+    catalog = json.loads((raw / "croissant.json").read_bytes())
+    if catalog["version"] != "1.0.0" or not any(
+        event.get("schema_version") == "EchoXFlow-2" for event in catalog["prov:wasGeneratedBy"]
+    ):
+        raise ValueError("Expected the EchoXFlow 1.0.0 release (EchoXFlow-2)")
     sets = {r["name"]: r["data"] for r in catalog["recordSet"]}
     arrays = {(r["arrays/recording_zarr_path"], r["arrays/array_path"]): r for r in sets["arrays"]}
-    recordings = {r["recordings/zarr_path"]: r for r in sets["recordings"]}
+    by_id = {r["arrays/array_id"]: r for r in sets["arrays"]}
+    recordings = {r["recordings/recording_id"]: r for r in sets["recordings"]}
     with (raw / "splits.csv").open() as stream:
         rows = list(csv.DictReader(stream))
     folds = {r["exam_id"]: int(r["five_fold_split"]) for r in rows}
-    if len(folds) != len(rows):
-        raise ValueError("Repeated exam in official splits")
+    with (raw / "view_classifier_probabilities.csv").open() as stream:
+        predictions = list(csv.DictReader(stream))
+    views = {r["recording_id"]: r for r in predictions}
+    if len(folds) != len(rows) or len(views) != len(predictions):
+        raise ValueError("Duplicate exam or recording in EchoXFlow metadata")
     if cfg["folds"] != {"train": [0, 1, 2], "validation": [3], "test": [4]}:
         raise ValueError("This protocol fixes official folds 0–2 / 3 / 4")
     partition = {f: split for split, values in cfg["folds"].items() for f in values}
     grouped, exclusions, hash_folds = defaultdict(list), [], {}
-    for link in sorted(sets["recording_links"], key=lambda r: r["recording_links/link_id"]):
-        if link["recording_links/panel_role_id"] != cfg["view"]:
-            continue
-        source, video = (link[f"recording_links/{k}_recording_zarr_path"] for k in ("source", "linked"))
-        frame_path = link["recording_links/linked_frames_array_path"]
-        identity = dict(link_id=link["recording_links/link_id"], source=source, video=video)
-        if (video, frame_path) not in arrays:
-            exclusions.append(dict(**identity, reason="unresolved_multiplane_frame_array"))
-            continue
-        exam = recordings[video]["recordings/exam_id"]
-        annotation_exam = recordings[source]["recordings/exam_id"]
+    for link in sets["recording_links"]:
+        source_id = link["recording_links/source_recording_id"]
+        document = link["recording_links/annotation_document_id"]
+        role = link["recording_links/panel_role_id"]
+        source = recordings[source_id]["recordings/zarr_path"]
+        frame = by_id[link["recording_links/linked_frame_array_id"]]
+        times = by_id[link["recording_links/linked_timestamp_array_id"]]
+        video_id = frame["arrays/recording_id"]
+        video = frame["arrays/recording_zarr_path"]
+        identity = dict(link_id=f"{source_id}/{document}/{role}", source=source, video=video)
+        exam = recordings[video_id]["recordings/exam_id"]
         fold = folds[exam]
-        if folds[annotation_exam] != fold:
-            raise ValueError(f"Linked annotation crosses official split: {identity}")
-        digest = arrays[(video, frame_path)]["arrays/data_sha256"]
-        if not digest or (digest in hash_folds and hash_folds[digest] != fold):
+        if (
+            recordings[source_id]["recordings/exam_id"] != exam
+            or recordings[video_id]["recordings/zarr_path"] != video
+            or times["arrays/recording_zarr_path"] != video
+            or times["arrays/recording_id"] != video_id
+        ):
+            raise ValueError(f"Mismatched examination or recording: {identity}")
+        frame_path = frame["arrays/array_path"]
+        if frame_path != "data/2d_brightness_mode":
+            exclusions.append(dict(**identity, reason="not_single_plane_bmode"))
+            continue
+        view = views[video_id]
+        if (
+            view["exam_id"] != exam
+            or view["zarr_path"] != video
+            or int(view["five_fold_split"]) != fold
+            or int(view["n_frames"]) != frame["arrays/shape"][0]
+        ):
+            raise ValueError(f"View prediction refers to a different video: {video_id}")
+        if not is_consensus_a4c(view):
+            exclusions.append(dict(**identity, reason="no_a4c_consensus"))
+            continue
+        digest = frame["arrays/data_sha256"]
+        if not digest or hash_folds.setdefault(digest, fold) != fold:
             raise ValueError(f"Missing content hash or duplicate video across folds: {identity}")
-        hash_folds[digest] = fold
-        contour_path = f"data/{cfg['view']}_contour"
-        if (source, contour_path) not in arrays or not arrays[(source, contour_path)]["arrays/shape"][0]:
+        manifest = json.loads((raw / source / ".zattrs").read_bytes())["recording_manifest"]
+        contour_path, ct_path = contour_paths(manifest, document, role, frame, times)
+        contour = arrays[(source, contour_path)]
+        if contour["arrays/coordinate_system"] != "physical_xy_m":
+            raise ValueError(f"Unknown contour coordinates: {identity}")
+        if not contour["arrays/shape"][0]:
             exclusions.append(dict(**identity, reason="empty_contour"))
             continue
-        time_path = link["recording_links/linked_timestamps_array_path"]
-        ct = checked_array(raw, source, f"timestamps/{cfg['view']}_contour", arrays)
+        time_path = times["arrays/array_path"]
+        ct = checked_array(raw, source, ct_path, arrays)
         vt = checked_array(raw, video, time_path, arrays)
         try:
             ci, vi, alignment = align_times(ct, vt, cfg)
+            if not len(vi):
+                raise InvalidSample("no_aligned_contour")
         except InvalidSample as exc:
             exclusions.append(dict(**identity, reason=str(exc)))
             continue
@@ -105,13 +167,16 @@ def index_sources(cfg):
             dict(
                 **identity,
                 exam_id=exam,
-                annotation_exam_id=annotation_exam,
+                annotation_exam_id=exam,
+                annotation_document_id=document,
+                panel_role_id=role,
                 fold=fold,
                 split=partition[fold],
                 video_sha256=digest,
                 frame_path=frame_path,
                 time_path=time_path,
                 contour_path=contour_path,
+                contour_timestamps_path=ct_path,
                 ci=ci,
                 vi=vi,
                 ct=ct,
@@ -138,8 +203,8 @@ def index_sources(cfg):
     return chosen, exclusions, arrays
 
 
-def build_sample(entry, arrays, cfg, output):
-    raw, size = Path(cfg["raw_root"]), cfg["image_size"]
+def phase_inputs(entry, arrays, cfg):
+    raw = ROOT / cfg["raw_root"]
     points = checked_array(raw, entry["source"], entry["contour_path"], arrays)
     source_attrs = json.loads((raw / entry["source"] / ".zattrs").read_text())
     video_attrs = json.loads((raw / entry["video"] / ".zattrs").read_text())
@@ -153,22 +218,44 @@ def build_sample(entry, arrays, cfg, output):
         entry["vt"],
         entry["ci"],
         entry["vi"],
-        vm.get("ecg", {}).get("qrs_trigger_times", []),
+        checked_array(raw, entry["video"], vm["ecg"]["qrs_events"]["times"]["zarr_path"], arrays),
         cfg,
     )
-    raw_frames = checked_array(raw, entry["video"], entry["frame_path"], arrays)
-    if raw_frames.ndim != 3 or raw_frames.dtype != np.uint8 or len(raw_frames) != len(entry["vt"]):
-        raise ValueError(f"Unexpected video layout: {entry['video']}")
     geometry = vm["metadata"]["bmode_geometry"]
     panel = next(
-        p for p in source_attrs["recording_manifest"]["linked_panels"] if p["semantic_id"] == cfg["view"]
+        p
+        for p in source_attrs["recording_manifest"]["linked_panels"]
+        if p["semantic_id"] == entry["panel_role_id"]
     )
     for key in ("depth_start_m", "depth_end_m", "tilt_rad", "width_rad", "grid_size"):
         if not np.allclose(panel["geometry"][key], geometry[key], atol=1e-9, rtol=0):
             raise ValueError(f"Annotation/video geometry mismatch: {entry['link_id']} {key}")
     if panel["linked_recording"]["recording_zarr_path"] != entry["video"]:
         raise ValueError("Catalog and annotation manifest links disagree")
-    grid = make_grid(geometry, size, raw_frames.shape[1:])
+    shape = arrays[(entry["video"], entry["frame_path"])]["arrays/shape"]
+    grid = make_grid(geometry, cfg["image_size"], shape[1:])
+    return points, phase, grid
+
+
+def reference_indices(entry, phase):
+    begin, _, end = phase.get("cycle_video_indices", phase["video_indices"])
+    correspondence = {int(v): int(c) for c, v in zip(entry["ci"], entry["vi"]) if begin <= v <= end}
+    # 与固定 mask 保持同一套参考，不把端点换回全局最近的另一条轮廓。
+    for c, v in zip(phase["contour_indices"], phase["video_indices"]):
+        correspondence[v] = c
+    for c, v in zip(phase.get("cycle_contour_indices", []), phase.get("cycle_video_indices", [])):
+        correspondence[v] = c
+    vi = np.array(sorted(correspondence), dtype=np.int64)
+    ci = np.array([correspondence[v] for v in vi], dtype=np.int64)
+    return ci, vi
+
+
+def build_sample(entry, arrays, cfg, output):
+    raw, size = ROOT / cfg["raw_root"], cfg["image_size"]
+    points, phase, grid = phase_inputs(entry, arrays, cfg)
+    raw_frames = checked_array(raw, entry["video"], entry["frame_path"], arrays)
+    if raw_frames.ndim != 3 or raw_frames.dtype != np.uint8 or len(raw_frames) != len(entry["vt"]):
+        raise ValueError(f"Unexpected video layout: {entry['video']}")
     begin, _, end = phase.get("cycle_video_indices", phase["video_indices"])
     images, sector = scan_convert(raw_frames[begin : end + 1], grid)
     selected = points[phase["contour_indices"]]
@@ -208,14 +295,7 @@ def build_sample(entry, arrays, cfg, output):
         sector_angles_rad=np.array(grid["angles_rad"]),
     )
     np.savez_compressed(output / train_path, **train_values)
-    correspondence = {int(v): int(c) for c, v in zip(entry["ci"], entry["vi"]) if begin <= v <= end}
-    # 与固定 mask 保持同一套参考，不把端点换回全局最近的另一条轮廓。
-    for c, v in zip(phase["contour_indices"], phase["video_indices"]):
-        correspondence[v] = c
-    for c, v in zip(phase.get("cycle_contour_indices", []), phase.get("cycle_video_indices", [])):
-        correspondence[v] = c
-    vi = np.array(sorted(correspondence), dtype=np.int64)
-    ci = np.array([correspondence[v] for v in vi], dtype=np.int64)
+    ci, vi = reference_indices(entry, phase)
     reference_m = points[ci].astype(np.float64)
     # 五层点均保留在独立评估文件中；不把未匹配帧插值为真值。
     cycle_reference = (
@@ -257,6 +337,9 @@ def build_sample(entry, arrays, cfg, output):
         frame_path=entry["frame_path"],
         video_timestamps_path=entry["time_path"],
         contour_path=entry["contour_path"],
+        contour_timestamps_path=entry["contour_timestamps_path"],
+        annotation_document_id=entry["annotation_document_id"],
+        panel_role_id=entry["panel_role_id"],
         reference_contour_indices=ci.tolist(),
         reference_video_indices=vi.tolist(),
         source_attrs_sha256=sha256(raw / entry["source"] / ".zattrs"),
@@ -301,7 +384,36 @@ def export_phase_indices(output):
     return destination
 
 
-def _verify_cache(output, fingerprint):
+def verify_cohort(records, audits, protocol, cycle):
+    """逐条核对本项目划分、参考帧和时相，不用总数代替视频身份。"""
+    expected = protocol["records"]
+    if [r["id"] for r in records] != [r["id"] for r in expected] or len(audits) != len(expected):
+        raise ValueError("EchoXFlow cohort differs from the frozen comparison list")
+    keys = ("id", "exam_id", "fold", "split", "video_sha256")
+    paths = (
+        "source",
+        "video",
+        "link_id",
+        "contour_path",
+        "contour_timestamps_path",
+        "frame_path",
+        "video_timestamps_path",
+        "source_attrs_sha256",
+        "video_attrs_sha256",
+    )
+    for record, audit, fixed in zip(records, audits, expected, strict=True):
+        if any(record[k] != fixed[k] for k in keys) or any(audit[k] != fixed[k] for k in keys + paths):
+            raise ValueError(f"EchoXFlow source or split changed: {record['id']}")
+        if cycle:
+            for key in ("video_indices", "contour_indices"):
+                if (
+                    audit["phase"]["cycle_" + key] != fixed["phase"]["cycle_" + key]
+                    or audit["reference_" + key] != fixed["reference_" + key]
+                ):
+                    raise ValueError(f"Cycle correspondence changed: {record['id']} {key}")
+
+
+def _verify_cache(output, fingerprint, protocol):
     manifest = output / "manifest.json"
     metadata = json.loads(manifest.read_text()) if manifest.is_file() else {}
     if metadata.get("fingerprint") != fingerprint or not metadata.get("records"):
@@ -310,6 +422,8 @@ def _verify_cache(output, fingerprint):
         for path in (output / row["training_file"], output / "evaluation" / f"{row['id']}.npz"):
             if not path.is_file() or not path.stat().st_size:
                 raise ValueError(f"Incomplete EchoXFlow cache: missing or empty {path}")
+    audits = json.loads((output / "audit.json").read_bytes())["records"]
+    verify_cohort(metadata["records"], audits, protocol, metadata["schema"] == 2)
     if metadata["schema"] == 2:
         export_phase_indices(output)
 
@@ -337,10 +451,20 @@ def prepare_echoxflow(config_path, output_dir=None):
     output = (ROOT / cfg["output_dir"]).resolve()
     if not output.is_relative_to(ROOT) or output == ROOT:
         raise ValueError("Derived output must be inside MaskEcho")
+    protocol = json.loads(PROTOCOL.read_bytes())
+    source_files = {f: sha256(ROOT / cfg["raw_root"] / f) for f in SOURCE_FILES}
+    if (
+        cfg["data_revision"] != protocol["data_revision"]
+        or cfg["folds"] != protocol["folds"]
+        or source_files != protocol["source_files_sha256"]
+    ):
+        raise ValueError("EchoXFlow release, folds or view metadata differs from the frozen cohort")
     provenance = dict(
         schema=schema,
         config=cfg,
-        source_files={f: sha256(Path(cfg["raw_root"]) / f) for f in ("croissant.json", "splits.csv")},
+        source_files=source_files,
+        protocol_sha256=sha256(PROTOCOL),
+        split_ids_sha256=protocol["split_ids_sha256"],
         code_files=module_hashes(
             prepare_echoxflow, select_cycle_phases, make_grid, SparseMaskDataset, write_json
         ),
@@ -351,7 +475,7 @@ def prepare_echoxflow(config_path, output_dir=None):
     )
     fingerprint = hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest()
     if output.exists():
-        _verify_cache(output, fingerprint)
+        _verify_cache(output, fingerprint, protocol)
         from maskecho.data.preview import render_previews
 
         render_previews(output, cfg["preview"])
@@ -361,6 +485,9 @@ def prepare_echoxflow(config_path, output_dir=None):
     for directory in ("training", "evaluation"):
         (output / directory).mkdir()
     entries, exclusions, arrays = index_sources(cfg)
+    if legacy:
+        included = {r["link_id"] for r in protocol["records"]}
+        entries = [r for r in entries if r["link_id"] in included]
     print(f"Resolved unique A4C videos: {len(entries)}; excluded links: {len(exclusions)}", flush=True)
     records, audits = [], []
     for i, entry in enumerate(entries):
@@ -398,6 +525,7 @@ def prepare_echoxflow(config_path, output_dir=None):
             },
         ),
     )
+    verify_cohort(records, audits, protocol, cycle)
     # manifest 标记图像/mask 缓存完整；独立时相索引随后导出，训练不读取 audit.json。
 
     write_json(

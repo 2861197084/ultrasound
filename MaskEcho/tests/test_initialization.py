@@ -41,6 +41,7 @@ class InitializationTests(unittest.TestCase):
         previous = dict(
             config=pretraining,
             data_fingerprint="external_masks",
+            audited_target_fingerprint="echoxflow_five_masks",
             backbone_sha256="public",
             backbone_source_sha256={"backbone.py": "same"},
         )
@@ -48,6 +49,7 @@ class InitializationTests(unittest.TestCase):
         source, target = Proposal(), Proposal()
         saved = dict(
             config=pretraining,
+            audited_target_fingerprint="echoxflow_five_masks",
             model=source.state_dict(),
             global_step=20000,
             backbone_sha256="public",
@@ -57,6 +59,20 @@ class InitializationTests(unittest.TestCase):
             path = Path(directory) / "final.pt"
             (path.parent / "run.json").write_text(json.dumps(previous))
             torch.save(saved, path)
+            selection_path = path.parent / "selection.json"
+            with self.assertRaisesRegex(ValueError, "selection record"):
+                initialize_pretrained_sequence(target, path, info)
+            selection_path.write_text(
+                json.dumps(
+                    dict(
+                        completed=True,
+                        selection="last",
+                        checkpoint=path.name,
+                        checkpoint_sha256=sha256(path),
+                        updates=20000,
+                    )
+                )
+            )
             before = torch.get_rng_state().clone()
             initialized = initialize_pretrained_sequence(target, path, info)
             torch.testing.assert_close(torch.get_rng_state(), before, atol=0, rtol=0)
@@ -81,6 +97,7 @@ class InitializationTests(unittest.TestCase):
                 initialize_pretrained_sequence(target, path, info)
 
             pretraining.update(selection_mode="validation_best", min_steps=5000)
+            selection_path.unlink()
             previous["validation"] = dict(data_fingerprint=info["data_fingerprint"])
             saved.update(global_step=4000, best_epe_mm=1.5)
             path = path.with_name("best.pt")

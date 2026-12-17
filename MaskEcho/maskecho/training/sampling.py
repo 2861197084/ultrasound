@@ -1,10 +1,38 @@
-"""多源训练的来源概率、样本配额和可精确恢复的随机顺序。"""
+"""整周期训练的检查抽样、预训练来源配额和可精确恢复的随机顺序。"""
 
 from __future__ import annotations
 
 import copy
 
 import numpy as np
+
+
+def training_exam_subset(records, count, seed):
+    """各训练折独立打乱，按分位数交错排列。同一检查的所有视频一起保留或排除。"""
+    exams = {}
+    for row in records:
+        if row["split"] != "train" or exams.setdefault(row["exam_id"], row["fold"]) != row["fold"]:
+            raise ValueError("Expected training exams assigned to exactly one fold")
+    if type(count) is not int or not 1 <= count <= len(exams):
+        raise ValueError(f"Expected 1 to {len(exams)} training exams")
+    rng = np.random.default_rng(seed)
+    ranked = []
+    for fold in sorted(set(exams.values())):
+        group = sorted(exam for exam, value in exams.items() if value == fold)
+        for i, index in enumerate(rng.permutation(len(group))):
+            ranked.append(((i + 0.5) / len(group), fold, group[index]))
+    chosen = {exam for _, _, exam in sorted(ranked)[:count]}
+    return [row for row in records if row["exam_id"] in chosen]
+
+
+def cycle_order(video_count, updates, rng):
+    """每次遍历无放回；小队列按需再遍历，以对齐调度和验证时点。"""
+    if not 1 <= video_count <= updates:
+        raise ValueError("An epoch must cover every training video")
+    order = []
+    while len(order) < updates:
+        order.extend(rng.permutation(video_count).tolist())
+    return order[:updates]
 
 
 def source_sampling(records):

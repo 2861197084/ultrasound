@@ -7,7 +7,7 @@ from torch import nn
 
 from maskecho.geometry.calibration import apply_geometry, observation_tensors
 from maskecho.geometry.correction import GeometryCorrector
-from maskecho.geometry.grid import track_points
+from maskecho.geometry.grid import track_points, track_sequence
 from maskecho.geometry.observations import wall_observation
 from maskecho.models.matching import MotionProposal
 from maskecho.models.segmentation import GeometryPredictor
@@ -61,7 +61,7 @@ class MaskEchoTracker(nn.Module):
                 grids = self.motion.forward_sequence(
                     video, sector, timestamps, encode_chunk_size=self.motion.cfg.get("encode_chunk_size", 1)
                 )["grids"]
-            points = torch.stack([track_points(grid, queries_ed) for grid in grids])
+            points = track_sequence(grids, queries_ed)
             return dict(
                 points=points,
                 initial_grids=grids,

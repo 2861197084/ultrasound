@@ -5,12 +5,272 @@ import unittest
 import torch
 
 from maskecho.geometry.constraints import TrajectoryConstraints
-from maskecho.geometry.grid import control_coordinates
+from maskecho.geometry.grid import control_coordinates, difference_laplacian
+from maskecho.geometry.speckle import (
+    _apply_metric,
+    _curvature_operator,
+    _local_motion,
+    _patch_system,
+    _preconditioner,
+    _refit_scale,
+    _stationary_residual,
+    _wall_normal_metric,
+    fit_motion,
+    motion_fit_config,
+)
 from maskecho.geometry.trajectory import (
     TrajectoryCorrector,
     cardiac_phase_basis,
     mask_anchor_basis,
 )
+
+
+class MotionFitTests(unittest.TestCase):
+    def test_wall_stage_separates_texture_support_and_local_weights(self):
+        torch.manual_seed(39)
+        times = torch.arange(6).float()
+        video = torch.rand(6, 1, 64, 64)
+        grids = torch.zeros(6, 2, 5, 5)
+        wall = torch.zeros_like(video[:1])
+        wall[..., 26:40] = 1
+        fit = motion_fit_config("texture")
+        raw = fit_motion(video, None, times, grids, **fit)
+        guided = fit_motion(video, None, times, grids, wall_probability=wall, **fit)
+        for stage, base, weights in (("texture", guided, None), ("local", raw, wall), (None, guided, wall)):
+            result = fit_motion(
+                video, None, times, grids, wall_probability=wall, local_fit="mean", wall_stage=stage, **fit
+            )
+            torch.testing.assert_close(result, _local_motion(base, weights, 1, "mean"))
+        with self.assertRaisesRegex(ValueError, "Wall-stage"):
+            fit_motion(video, None, times, grids, wall_probability=wall, wall_stage="local", **fit)
+
+    def test_stationary_residual_separates_fixed_pattern_from_moving_texture(self):
+        torch.manual_seed(11)
+        texture = torch.rand(1, 1, 65, 65)
+        video = torch.cat([texture.roll(2 * i, -1) for i in range(7)])
+        fixed = (torch.arange(65) * (torch.pi / 7)).sin().expand_as(texture)
+        shifts = torch.zeros(7, 2, 9, 9)
+        shifts[:, 0] = (2 * torch.arange(7))[:, None, None]
+        sector = torch.ones_like(texture)
+        for pattern in (fixed, torch.zeros_like(fixed)):
+            actual = _stationary_residual(video + pattern, sector, shifts)
+            torch.testing.assert_close(actual[..., 16:-16], pattern[..., 16:-16], atol=2e-5, rtol=0)
+        same = texture.expand_as(video)
+        actual = _stationary_residual(same, sector, torch.zeros_like(shifts))
+        torch.testing.assert_close(actual, torch.zeros_like(texture), atol=2e-5, rtol=0)
+
+    def test_local_motion_smooths_noise_and_preserves_affine_wall_deformation(self):
+        torch.manual_seed(44)
+        wall = torch.rand(1, 1, 96, 96)
+        x, y = control_coordinates(torch.empty(13, 13), 96).unbind(-1)
+        affine = torch.stack((x + 2 * y - 97, y - 3 * x))[None] / 32
+        noisy = affine + torch.randn_like(affine)
+        for scale in (1, 2):
+            actual = _local_motion(affine, wall, scale, "affine")
+            torch.testing.assert_close(actual, affine, atol=5e-5, rtol=0)
+            for method in ("mean", "affine"):
+                smoothed = _local_motion(noisy, wall, scale, method)
+                self.assertLess((smoothed - affine).square().mean(), (noisy - affine).square().mean())
+                constant = torch.full_like(affine, 2.0)
+                torch.testing.assert_close(_local_motion(constant, None, scale, method), constant)
+
+    def test_motion_fit_settings_round_trip_with_local_regression(self):
+        times = torch.arange(4).float()
+        video = torch.zeros(4, 1, 64, 64)
+        grids = times[:, None, None, None].expand(-1, 2, 5, 5)
+        for method in ("mean", "affine"):
+            cfg = motion_fit_config("texture", local_fit=method, refit_scale=True, velocity_curvature=0.01)
+            self.assertEqual(cfg, motion_fit_config(**cfg))
+            actual = fit_motion(video, None, times, grids, **cfg)
+            torch.testing.assert_close(actual, grids, atol=1e-4, rtol=0)
+
+    def test_refit_scale_matches_one_parameter_least_squares_after_last_update(self):
+        torch.manual_seed(61)
+        links = torch.eye(5)[:, 1:].diff(dim=0)
+        current = torch.randn(4, 2 * 7 * 7)
+        increment = 0.3 * torch.randn_like(current)
+        gx, gy = torch.randn(2, 4, 7, 7)
+        dx, dy = (links @ (current - increment - 1.14 * current)).view(4, 2, 7, 7).unbind(1)
+        residual = dx * gx + dy * gy
+        system = gx.square(), gx * gy, gy.square(), gx * residual, gy * residual
+        actual = _refit_scale(current, increment, links, system)
+        torch.testing.assert_close(actual, 1.14 * current)
+        no_texture = tuple(torch.zeros_like(t) for t in system)
+        torch.testing.assert_close(_refit_scale(current, increment, links, no_texture), current)
+
+    def test_regional_scale_shares_time_not_opposite_wall_amplitudes(self):
+        links = torch.eye(5)[:, 1:].diff(dim=0)
+        t = torch.arange(1, 5).float().view(4, 1, 1, 1)
+        current = t.expand(-1, 2, 7, 16).reshape(4, -1)
+        change = torch.full((4, 7, 16), 0.12)
+        change[:, :, 8:] *= -1
+        residual = -0.25 - change
+        ones, zeros = torch.ones_like(change), torch.zeros_like(change)
+        system = (ones, zeros, zeros, residual, zeros)
+        increment = 0.25 * current
+        shared = _refit_scale(current, increment, links, system)
+        torch.testing.assert_close(shared, current)
+        local = _refit_scale(current, increment, links, system, regional=True).view(4, 2, 7, 16)
+        torch.testing.assert_close(local[..., :4], 1.12 * current.view_as(local)[..., :4])
+        torch.testing.assert_close(local[..., -4:], 0.88 * current.view_as(local)[..., -4:])
+        no_texture = (zeros,) * 5
+        unchanged = _refit_scale(current, increment, links, no_texture, regional=True)
+        torch.testing.assert_close(unchanged, current)
+
+    def test_wall_anchor_is_strong_across_a_straight_wall_and_isotropic_away(self):
+        wall = torch.zeros(1, 1, 112, 112)
+        wall[:, :, :, 48:65] = 1
+        metric = _wall_normal_metric(wall, (15, 15))
+        value = torch.ones(2, 2, 15, 15)
+        anchored = _apply_metric(value.flatten(1), metric).reshape_as(value)
+        torch.testing.assert_close(anchored[:, 0], value[:, 0])
+        torch.testing.assert_close(anchored[:, :, :, 0], value[:, :, :, 0])
+        self.assertLess(anchored[:, 1, :, 7].max(), 0.02)
+        swap = _wall_normal_metric(wall.transpose(-2, -1), (15, 15))
+        rotated = _apply_metric(value.flatten(1), swap).reshape_as(value)
+        torch.testing.assert_close(anchored.flip(1).transpose(-1, -2), rotated)
+
+    def test_directional_anchor_requires_prediction_and_preserves_stationary_motion(self):
+        video = torch.zeros(4, 1, 64, 64)
+        grids = torch.zeros(4, 2, 5, 5)
+        times = torch.arange(4).float()
+        cfg = motion_fit_config("texture")
+        with self.assertRaisesRegex(ValueError, "Directional"):
+            fit_motion(video, None, times, grids, wall_normal=True, **cfg)
+        wall = torch.rand_like(video[:1])
+        actual = fit_motion(video, None, times, grids, wall_probability=wall, wall_normal=True, **cfg)
+        torch.testing.assert_close(actual, grids)
+
+    def test_velocity_curvature_is_affine_invariant_and_matches_hessian_energy(self):
+        torch.manual_seed(36)
+        value = torch.randn(3, 8, 11, dtype=torch.float64, requires_grad=True)
+        terms = value.diff(n=2, dim=-2).square().sum() + value.diff(n=2, dim=-1).square().sum()
+        energy = terms / 2 + value.diff(dim=-1).diff(dim=-2).square().sum()
+        reference = torch.autograd.grad(energy, value)[0]
+        torch.testing.assert_close(_curvature_operator(value), reference, atol=1e-10, rtol=0)
+        x, y = control_coordinates(value, (40, 72)).unbind(-1)
+        torch.testing.assert_close(_curvature_operator(3 * x - 2 * y + 8), torch.zeros_like(x))
+
+    def test_curvature_alone_preserves_constant_affine_velocity(self):
+        times = torch.arange(5).float()
+        video = torch.zeros(5, 1, 64, 64)
+        x, y = control_coordinates(torch.empty(8, 8), 64).unbind(-1)
+        velocity = torch.stack([x - 2 * y, x + y]) / 32
+        grids = times[:, None, None, None] * velocity
+        fit = motion_fit_config("texture", spatial=0, velocity_curvature=0.02)
+        actual = fit_motion(video, None, times, grids, **fit)
+        torch.testing.assert_close(actual, grids, atol=1e-4, rtol=0)
+
+    def test_texture_support_changes_only_relative_patch_weights(self):
+        warped = torch.zeros(2, 4, 5, 5)
+        warped[:, (1, 3)] = 1
+        warped[1, 0, :, :2] = -0.2
+        warped[1, 0, :, 3:] = 0.2
+        support = torch.full((1, 1, 5, 5), 0.1)
+        original = _patch_system(warped, [1], 2, 1)
+        uniform = _patch_system(warped, [1], 2, 1, support)
+        torch.testing.assert_close(original, uniform)
+        support[:, :, :, 3:] = 1
+        weighted = _patch_system(warped, [1], 2, 1, support)
+        self.assertAlmostEqual(float(original[3][0, 1, 1]), 0, places=6)
+        self.assertGreater(weighted[3][0, 1, 1], 0.1)
+
+    def test_motion_bending_inverse_matches_grid_operator(self):
+        torch.manual_seed(35)
+        t, h, w = 6, 7, 5
+        temporal = torch.randn(t, t, dtype=torch.float64)
+        temporal = temporal @ temporal.T + torch.eye(t, dtype=torch.float64) * 0.01
+        value = torch.randn(t, 2 * h * w, dtype=torch.float64)
+        curvature = difference_laplacian(difference_laplacian(value.view(-1, h, w)))
+        rhs = temporal @ value + 0.01 * curvature.reshape_as(value)
+        recovered = _preconditioner(temporal, 0.01, h, w)(rhs)
+        torch.testing.assert_close(recovered, value, atol=1e-11, rtol=1e-11)
+
+    def test_texture_follows_known_translation_without_end_closure(self):
+        torch.manual_seed(22)
+        frame = torch.nn.functional.avg_pool2d(torch.rand(1, 1, 128, 128), 5, 1, 2)
+        video = torch.cat([frame.roll((i, 2 * i), (-2, -1)) for i in range(10)])
+        times = torch.arange(len(video)).float()
+        truth = times[:, None, None, None] * torch.tensor([2.0, 1.0])[None, :, None, None]
+        grids = (0.7 * truth).expand(-1, -1, 9, 9).contiguous()
+        smooth = fit_motion(video, None, times, grids, **motion_fit_config("smooth"))
+        aligned = fit_motion(video, None, times, grids, **motion_fit_config("texture"))
+        torch.testing.assert_close(smooth, grids, atol=1e-4, rtol=0)
+        self.assertEqual(aligned[0].count_nonzero(), 0)
+        self.assertLess((aligned - truth)[:, :, 2:7, 2:7].norm(dim=1).mean(), 0.9)
+        self.assertGreater(aligned[-1, 0, 4, 4], grids[-1, 0, 4, 4])
+
+    def test_irregular_time_no_support_and_noisy_positions(self):
+        times = torch.tensor([0.0, 0.04, 0.07, 0.12, 0.13])
+        grids = (times * 45)[:, None, None, None].expand(-1, 2, 4, 4).clone()
+        video = torch.rand(5, 1, 64, 64)
+        sector = torch.zeros_like(video[:1], dtype=torch.bool)
+        for mode in ("smooth", "texture"):
+            actual = fit_motion(video, sector, times, grids, **motion_fit_config(mode))
+            torch.testing.assert_close(actual, grids, atol=0.001, rtol=0)
+        noisy = grids.clone()
+        noisy[2] += 2
+        smooth = fit_motion(video, sector, times, noisy, **motion_fit_config("smooth"))
+        self.assertLess((grids - smooth).square().sum(), (noisy - grids).square().sum())
+        self.assertEqual(smooth[0].count_nonzero(), 0)
+
+    def test_reject_invalid_fit_parameters(self):
+        self.assertIsNone(motion_fit_config(None))
+        for mode, kwargs in (
+            (None, dict(temporal=0.1)),
+            ("smooth", dict(anchor=0)),
+            ("texture", dict(temporal=float("nan"))),
+            ("smooth", dict(spatial=-1)),
+            ("texture", dict(velocity_curvature=-1)),
+            (None, dict(velocity_curvature=0.1)),
+            ("texture", dict(lags=[1, 1])),
+            ("texture", dict(lags=[0, 3])),
+            ("smooth", dict(lags=[1, 2])),
+            ("smooth", dict(refit_scale=True)),
+            ("texture", dict(refit_scale="after")),
+            ("texture", dict(refit_scale="regional")),
+            ("texture", dict(refit_scale="unknown", local_fit="mean")),
+            ("texture", dict(local_fit="unsupported")),
+            ("texture", dict(static_fraction=1.1)),
+            ("texture", dict(static_compensated=True)),
+            ("texture", dict(static_fraction=-0.1)),
+            (None, dict(static_fraction=0.5)),
+            ("smooth", dict(local_fit="mean")),
+            ("texture", dict(passes=0)),
+        ):
+            with self.assertRaises(ValueError):
+                motion_fit_config(mode, **kwargs)
+
+    def test_no_texture_pairs_must_not_fall_back_to_smoothing(self):
+        with self.assertRaisesRegex(ValueError, "No valid texture links"):
+            fit_motion(
+                torch.zeros(2, 1, 32, 32),
+                None,
+                torch.arange(2).float(),
+                torch.zeros(2, 2, 3, 3),
+                **motion_fit_config("texture", lags=[2, 4, 8]),
+            )
+
+    def test_zero_start_and_no_anchor_do_not_use_network_motion(self):
+        torch.manual_seed(2)
+        frame = torch.rand(1, 1, 64, 64)
+        video = torch.cat([frame.roll(i, -1) for i in range(5)])
+        times = torch.arange(len(video)).float()
+        initial = torch.randn(5, 2, 5, 5)
+        initial[0] = 0
+        cfg = motion_fit_config("texture", anchor=0, zero_start=True)
+        actual = fit_motion(video, None, times, initial, **cfg)
+        reference = fit_motion(video, None, times, torch.zeros_like(initial), **cfg)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        self.assertGreater(actual[-1, 0, 2, 2], 2)
+
+    def test_denser_motion_grid_preserves_translation_scale(self):
+        video = torch.zeros(5, 1, 64, 64)
+        times = torch.arange(len(video)).float()
+        grids = times[:, None, None, None].expand(-1, 2, 5, 5)
+        actual = fit_motion(video, None, times, grids, **motion_fit_config("texture", grid_scale=2))
+        self.assertEqual(actual.shape, (5, 2, 9, 9))
+        torch.testing.assert_close(actual[:, :, ::2, ::2], grids, atol=1e-4, rtol=0)
 
 
 class TrajectoryTests(unittest.TestCase):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 from PIL import Image, ImageDraw
-from scipy.ndimage import distance_transform_edt, label, map_coordinates
+from scipy.ndimage import distance_transform_edt, gaussian_filter1d, label, map_coordinates
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
@@ -13,7 +13,34 @@ from skimage.morphology import skeletonize
 from maskecho.geometry.boundaries import mask_geometry
 
 
-def wall_observation(mask, sector, max_points=512):
+def _arc_positions(points, positions):
+    arc = np.r_[0.0, np.linalg.norm(np.diff(points, axis=0), axis=1).cumsum()]
+    return arc, np.stack([np.interp(positions, arc, axis) for axis in points.T], axis=-1)
+
+
+def wall_arc(component, path_xy, count=48):
+    """从二值心肌区域的最长骨架路径估计相对弧长。左右只按图像横坐标排序。"""
+    if path_xy[0, 0] > path_xy[-1, 0]:
+        path_xy = path_xy[::-1]
+    path = gaussian_filter1d(path_xy.astype(float), 4, axis=0, mode="nearest")
+    # 骨架端部易随壁厚改变而缩短或拐向封口角。各自从内部沿局部切向延伸到边缘。
+    mask = component.astype(np.float32)
+    for _ in range(2):
+        arc, (inner, deeper) = _arc_positions(path, [18.0, 36.0])
+        extent = np.linalg.norm(inner - deeper)
+        if arc[-1] < 72 or extent < 1:
+            raise ValueError("Wall skeleton is too short or degenerate")
+        ray = inner + np.arange(0.0, 70.0, 0.5)[:, None] * (inner - deeper) / extent
+        outside = np.flatnonzero(map_coordinates(mask, ray.T[::-1], order=1) <= 0.5)
+        if not len(outside) or outside[0] < 6:
+            raise ValueError("Cannot identify the wall end from the skeleton")
+        path = np.vstack((ray[outside[0] - 1], path[arc > 18]))[::-1]
+    length = np.linalg.norm(np.diff(path, axis=0), axis=1).sum()
+    _, samples = _arc_positions(path, (np.arange(count) + 0.5) * (length / count))
+    return samples.astype(np.float32)
+
+
+def wall_observation(mask, sector, max_points=512, *, include_arc=False):
     """最大连通域、最长骨架路径端部及最近目标边界有效性。
 
     两个骨架端部仅为基底封口候选，不是自动确认的解剖标志。
@@ -83,6 +110,8 @@ def wall_observation(mask, sector, max_points=512):
             raise ValueError("Finite skeleton geodesic has no predecessor")
         path.append(previous)
     path_yx = yx[path[::-1]]
+    if include_arc:
+        observation["wall_arc"] = wall_arc(component, path_yx[:, ::-1])
     arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(path_yx, axis=0), axis=1))]
     half_width = distance_transform_edt(component)[tuple(path_yx.T)]
     radii = np.array(
@@ -163,11 +192,16 @@ def cavity_observation(mask, sector, boundary_valid_mask, max_points=512):
     return observation
 
 
-def sample_observations(sample):
+def sample_observations(sample, *, include_arc=False):
     """旧心肌协议保持原路径；新腔体协议必须显式给出边缘有效区域。"""
     semantics = sample.get("mask_semantics", "myocardium")
+    if include_arc and semantics != "myocardium":
+        raise ValueError("Wall arc constraints require myocardial masks")
     if semantics == "myocardium":
-        return [wall_observation(mask[0], sample["sector_mask"]) for mask in sample["masks"]]
+        return [
+            wall_observation(mask[0], sample["sector_mask"], include_arc=include_arc)
+            for mask in sample["masks"]
+        ]
     if semantics == "lv_cavity":
         validity = sample["boundary_valid_masks"]
         if len(validity) != len(sample["masks"]):

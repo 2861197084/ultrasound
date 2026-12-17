@@ -22,6 +22,7 @@ from maskecho.utils.experiment import (
     sha256,
     write_json,
 )
+from maskecho.utils.progress import TrainingProgress
 
 
 def training_inputs(sample, observations, device):
@@ -175,6 +176,9 @@ def train_step_budget(
     info,
     run,
     resume,
+    *,
+    progress="off",
+    progress_interval=30.0,
 ):
     """固定更新预算的训练、恢复和独立预算选模；不改变旧 epoch 入口。"""
     max_steps = cfg["max_steps"]
@@ -210,102 +214,136 @@ def train_step_budget(
         if scheduler.last_epoch != global_step:
             raise ValueError("Scheduler/checkpoint update count mismatch")
     (run / "validation").mkdir(exist_ok=True)
-    for stop in boundaries:
-        if stop <= global_step:
-            continue
-        began, start = time.monotonic(), global_step
-        model.train()
-        totals, matching, solver = training_totals()
-        first_lr = [g["lr"] for g in optimizer.param_groups]
-        while global_step < stop:
-            sample, targets = next_training_sample(sampler, rng, train, target_seed)
-            last_lr = [g["lr"] for g in optimizer.param_groups]
-            train_update(
-                model,
-                sample,
-                geometries[sample["id"]],
-                targets,
-                cfg,
-                device,
-                optimizer,
-                scheduler,
-                loss_fn,
-                corrector,
-                totals,
-                matching,
-                solver,
-            )
-            global_step += 1
-        row = dict(
-            global_step=global_step,
-            updates=global_step - start,
-            completed_traversals=global_step // len(train),
-            traversal_position=sampler["position"],
-            sample_order_sha256=sampler["order_sha256"],
-            **{k: v / (global_step - start) for k, v in totals.items()},
-            first_update_lrs=first_lr,
-            last_update_lrs=last_lr,
-            next_update_lrs=[g["lr"] for g in optimizer.param_groups],
-            training_seconds=time.monotonic() - began,
-            matching=matching,
-        )
-        if corrector is not None:
-            row["solver"] = solver
-        improved = []
-        if global_step in validation_steps:
-            predictions = (
-                run / "predictions" / f"step_{global_step:06d}" if global_step in milestones else None
-            )
-            result = evaluate(
-                model, validation, None, geometries, cfg, device, modes=modes, output_dir=predictions
-            )
-            result.update(
+    evaluation_options = dict(progress=progress, progress_interval=progress_interval)
+    current = best[str(max_steps)][primary]
+    with TrainingProgress(
+        max_steps,
+        "Pairs",
+        initial=global_step,
+        history=history,
+        primary=primary,
+        mode=progress,
+        interval=progress_interval,
+        best=current["epe_mm"],
+        best_at=current["global_step"],
+        index="step",
+    ) as display:
+        for stop in boundaries:
+            if stop <= global_step:
+                continue
+            began, start = time.monotonic(), global_step
+            model.train()
+            totals, matching, solver = training_totals()
+            first_lr = [g["lr"] for g in optimizer.param_groups]
+            while global_step < stop:
+                sample, targets = next_training_sample(sampler, rng, train, target_seed)
+                before = totals["total"]
+                last_lr = [g["lr"] for g in optimizer.param_groups]
+                train_update(
+                    model,
+                    sample,
+                    geometries[sample["id"]],
+                    targets,
+                    cfg,
+                    device,
+                    optimizer,
+                    scheduler,
+                    loss_fn,
+                    corrector,
+                    totals,
+                    matching,
+                    solver,
+                )
+                global_step += 1
+                display.step(totals["total"] - before, last_lr, video=f"{sampler['position']}/{len(train)}")
+            row = dict(
                 global_step=global_step,
-                geometry_sha256=info["geometry_sha256"],
-                backbone_sha256=info["backbone_sha256"],
+                updates=global_step - start,
+                completed_traversals=global_step // len(train),
+                traversal_position=sampler["position"],
+                sample_order_sha256=sampler["order_sha256"],
+                **{k: v / (global_step - start) for k, v in totals.items()},
+                first_update_lrs=first_lr,
+                last_update_lrs=last_lr,
+                next_update_lrs=[g["lr"] for g in optimizer.param_groups],
+                training_seconds=time.monotonic() - began,
+                matching=matching,
             )
-            write_json(run / "validation" / f"step_{global_step:06d}.json", result)
-            row.update(validation=result["summary"], validation_seconds=result["evaluation_seconds"])
-            for budget in milestones:
-                if global_step <= budget:
-                    for mode in modes:
-                        epe = result["summary"][mode]["epe_mm"]
-                        if epe < best[str(budget)][mode]["epe_mm"]:
-                            best[str(budget)][mode] = dict(epe_mm=epe, global_step=global_step)
-                            improved.append((budget, mode))
-        history.append(row)
-        state = checkpoint_state(
-            model, cfg, global_step // len(train), info, best[str(max_steps)][primary]["epe_mm"]
-        )
-        state.update(global_step=global_step, selection_mode=primary)
-        for budget, mode in improved:
-            atomic_checkpoint(
-                run / f"best_{budget}_{mode}.pt",
-                dict(
-                    state,
-                    selection_mode=mode,
-                    selection_budget=budget,
-                    best_epe_mm=best[str(budget)][mode]["epe_mm"],
-                ),
+            if corrector is not None:
+                row["solver"] = solver
+            improved = []
+            if global_step in validation_steps:
+                predictions = (
+                    run / "predictions" / f"step_{global_step:06d}" if global_step in milestones else None
+                )
+                with display.paused():
+                    result = evaluate(
+                        model,
+                        validation,
+                        None,
+                        geometries,
+                        cfg,
+                        device,
+                        modes=modes,
+                        output_dir=predictions,
+                        **evaluation_options,
+                    )
+                    result.update(
+                        global_step=global_step,
+                        geometry_sha256=info["geometry_sha256"],
+                        backbone_sha256=info["backbone_sha256"],
+                    )
+                    write_json(run / "validation" / f"step_{global_step:06d}.json", result)
+                    row.update(validation=result["summary"], validation_seconds=result["evaluation_seconds"])
+                    for budget in milestones:
+                        if global_step <= budget:
+                            for mode in modes:
+                                epe = result["summary"][mode]["epe_mm"]
+                                if epe < best[str(budget)][mode]["epe_mm"]:
+                                    best[str(budget)][mode] = dict(epe_mm=epe, global_step=global_step)
+                                    improved.append((budget, mode))
+                    current = best[str(max_steps)][primary]
+                    display.validation(
+                        global_step,
+                        result["summary"][primary]["epe_mm"],
+                        current["epe_mm"],
+                        current["global_step"],
+                        improved=(max_steps, primary) in improved,
+                    )
+            history.append(row)
+            state = checkpoint_state(
+                model, cfg, global_step // len(train), info, best[str(max_steps)][primary]["epe_mm"]
             )
-        state.update(
-            optimizer=optimizer.state_dict(),
-            scheduler=scheduler.state_dict(),
-            sampler=sampler,
-            sample_rng=rng.bit_generator.state,
-            torch_rng=torch.get_rng_state(),
-            cuda_rng=torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
-            python_rng=random.getstate(),
-            numpy_rng=np.random.get_state(),
-            best_by_budget=best,
-            history=history,
-        )
-        if global_step in milestones:
-            atomic_checkpoint(run / f"step_{global_step:06d}.pt", state)
-        atomic_checkpoint(run / "last.pt", state)
-        with (run / "history.jsonl").open("a") as handle:
-            handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
-        print(json.dumps(row, ensure_ascii=False, allow_nan=False), flush=True)
+            state.update(global_step=global_step, selection_mode=primary)
+            for budget, mode in improved:
+                atomic_checkpoint(
+                    run / f"best_{budget}_{mode}.pt",
+                    dict(
+                        state,
+                        selection_mode=mode,
+                        selection_budget=budget,
+                        best_epe_mm=best[str(budget)][mode]["epe_mm"],
+                    ),
+                )
+            state.update(
+                optimizer=optimizer.state_dict(),
+                scheduler=scheduler.state_dict(),
+                sampler=sampler,
+                sample_rng=rng.bit_generator.state,
+                torch_rng=torch.get_rng_state(),
+                cuda_rng=torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
+                python_rng=random.getstate(),
+                numpy_rng=np.random.get_state(),
+                best_by_budget=best,
+                history=history,
+            )
+            if global_step in milestones:
+                atomic_checkpoint(run / f"step_{global_step:06d}.pt", state)
+            atomic_checkpoint(run / "last.pt", state)
+            with (run / "history.jsonl").open("a") as handle:
+                handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+            if progress == "off":
+                print(json.dumps(row, ensure_ascii=False, allow_nan=False), flush=True)
     # 只为固定预算及确实入选的权重导出预测，同一更新次数不重复评估。
     exported = set(milestones)
     selections = {}
@@ -338,6 +376,7 @@ def train_step_budget(
                     device,
                     modes=modes,
                     output_dir=run / "predictions" / f"step_{step:06d}",
+                    **evaluation_options,
                 )
                 if not math.isclose(result["summary"][mode]["epe_mm"], selected["epe_mm"], abs_tol=1e-6):
                     raise ValueError("Exported checkpoint disagrees with model selection")

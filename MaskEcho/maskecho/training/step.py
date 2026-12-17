@@ -18,6 +18,7 @@ from maskecho.losses.motion import (
     local_ncc_loss,
     sample_image,
     temporal_deformation_loss,
+    wall_arc_loss,
 )
 from maskecho.losses.paired_warp import paired_warp_loss
 
@@ -53,8 +54,9 @@ def sequence_update(
     masks = {
         t: torch.as_tensor(mask, device=device).float()[None] for t, mask in zip(indices, sample["masks"])
     }
+    arc_weight = cfg.get("wall_arc_weight", 0.0)
     if observations is None:
-        observations = sample_observations(sample)
+        observations = sample_observations(sample, include_arc=arc_weight > 0)
     geometry = {t: observation_tensors(obs, device) for t, obs in zip(indices, observations)}
     roi = torch.as_tensor(matching_roi(sample, 0), device=device)[None, None].float()
     sector_distance = torch.as_tensor(
@@ -180,6 +182,15 @@ def sequence_update(
                 correction_rms_px=float((target - grids.detach()).square().mean().sqrt()),
                 correction_max_px=float((target - grids.detach()).norm(dim=1).max()),
             )
+    if arc_weight:
+        if any("wall_arc" not in obs for obs in observations):
+            raise ValueError(f"Missing myocardial arc: {sample['id']}")
+        arcs = torch.as_tensor(np.stack([obs["wall_arc"] for obs in observations]), device=device)
+        auxiliary = arc_weight * wall_arc_loss(proxy[indices], arcs, images.shape[-1])
+        if not torch.isfinite(auxiliary):
+            raise FloatingPointError(f"Nonfinite wall arc loss: {sample['id']}")
+        auxiliary.backward()
+        values["wall_arc"] = float(auxiliary.detach())
     deformation = None
     if cfg.get("temporal_deformation_weight", 0.0) > 0:
         auxiliary, deformation = temporal_deformation_loss(
@@ -246,6 +257,7 @@ def sequence_update(
     )
     values["total"] += values.get("synthetic_correspondence", 0.0)
     values["total"] += values.get("temporal_deformation", 0.0)
+    values["total"] += values.get("wall_arc", 0.0)
     if paired is not None:
         values["total"] += values["paired_warp"]
     result = dict(loss=values, gradient_norm=float(gradient_norm), frames=len(images), solver=solver)

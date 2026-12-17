@@ -41,7 +41,11 @@ def benchmark_sequence(tracker, dataset, device, *, progress="auto", progress_in
 
     rows = {i: dict(id=dataset.records[i]["id"], seconds=[]) for i in order}
     with Progress(
-        len(order[:3]) + 3 * len(order), "Native benchmark", mode=progress, interval=progress_interval
+        len(order[:3]) + 3 * len(order),
+        "Native benchmark",
+        mode=progress,
+        interval=progress_interval,
+        multiline=True,
     ) as display:
         for index in order[:3]:
             infer(*prepare(index))
@@ -49,7 +53,8 @@ def benchmark_sequence(tracker, dataset, device, *, progress="auto", progress_in
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
         for repeat in range(3):
-            for index in order:
+            measured = 0.0
+            for count, index in enumerate(order, 1):
                 inputs = prepare(index)
                 torch.cuda.synchronize(device)
                 started = time.perf_counter()
@@ -62,7 +67,8 @@ def benchmark_sequence(tracker, dataset, device, *, progress="auto", progress_in
                     raise ValueError("Nonfinite prediction or nonidentity query frame")
                 rows[index].update(frames=len(inputs[0]), query_points=len(inputs[1]))
                 rows[index]["seconds"].append(elapsed)
-                display.update(phase=f"pass{repeat + 1}")
+                measured += elapsed
+                display.update(phase=f"pass{repeat + 1}/3", mean=f"{measured / count:.3f}s/video")
             message = json.dumps(dict(benchmark_pass=repeat + 1, videos=len(order)))
             if progress == "off":
                 print(message, flush=True)

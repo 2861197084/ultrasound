@@ -39,6 +39,7 @@ from maskecho.utils.experiment import (
     source_files,
     write_json,
 )
+from maskecho.utils.progress import TrainingProgress
 
 
 def validate_pairwise_config(cfg):
@@ -186,6 +187,7 @@ def export_pairwise_models(
     primary_mode,
     selection_modes,
     best_by_mode,
+    evaluation_options,
 ):
     root = ROOT / cfg["data_root"]
     selections, evaluated_epochs = {}, {}
@@ -209,6 +211,7 @@ def export_pairwise_models(
                 output_dir=prediction_dir,
                 safeguard=cfg.get("evaluate_safeguard", False),
                 modes=("proposal", "safeguarded") if "safeguarded" in selection_modes else None,
+                **evaluation_options,
             )
             result.update(
                 best_epoch=best["epoch"],
@@ -310,6 +313,7 @@ def run_pairwise(cfg, args):
         ),
         flush=True,
     )
+    evaluation_options = dict(progress=args.progress, progress_interval=args.progress_interval)
     if "max_steps" in cfg:
         train_step_budget(
             model,
@@ -326,6 +330,7 @@ def run_pairwise(cfg, args):
             info,
             run,
             args.resume,
+            **evaluation_options,
         )
         return
     best_epe, start_epoch, history = float("inf"), 0, []
@@ -344,81 +349,121 @@ def run_pairwise(cfg, args):
         history = [json.loads(line) for line in (run / "history.jsonl").read_text().splitlines()]
         if len(history) != start_epoch:
             raise ValueError("History/checkpoint mismatch")
-    for epoch in range(start_epoch, cfg["epochs"]):
-        began = time.monotonic()
-        model.train()
-        totals, matching_totals, solver_totals = training_totals()
-        order_digest = hashlib.sha256()
-        for sample_index in rng.permutation(len(train)):
-            sample = train[int(sample_index)]
-            targets = training_targets(sample, epoch, target_seed)
-            order_digest.update(json.dumps([sample["id"], targets]).encode())
-            train_update(
-                model,
-                sample,
-                geometries[sample["id"]],
-                targets,
-                cfg,
-                device,
-                optimizer,
-                scheduler,
-                loss_fn,
-                corrector,
-                totals,
-                matching_totals,
-                solver_totals,
-            )
-        row = dict(
-            epoch=epoch + 1,
-            **{k: v / len(train) for k, v in totals.items()},
-            lora_lr=optimizer.param_groups[0]["lr"],
-            head_lr=optimizer.param_groups[1]["lr"],
-            training_seconds=time.monotonic() - began,
-            sample_order_sha256=order_digest.hexdigest(),
-        )
-        if corrector is not None:
-            row["solver"] = solver_totals
-        if model.head_type == "local_refine":
-            row["matching"] = matching_totals
-        improved_modes = []
-        if (epoch + 1) % cfg["validation_interval"] == 0 or epoch + 1 == cfg["epochs"]:
-            validation_result = evaluate(
-                model,
-                validation,
-                None,
-                geometries,
-                cfg,
-                device,
-                modes=("proposal", "safeguarded") if "safeguarded" in selection_modes else None,
-            )
-            row["validation"] = validation_result["summary"]
-            for mode in selection_modes:
-                epe = row["validation"][mode]["epe_mm"]
-                if epe < best_by_mode[mode]:
-                    improved_modes.append(mode)
-                    best_by_mode[mode] = epe
-            best_epe = best_by_mode[primary_mode]
-        history.append(row)
-        with (run / "history.jsonl").open("a") as handle:
-            handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
-        state = checkpoint_state(model, cfg, epoch + 1, info, best_epe)
-        state.update(selection_mode=primary_mode, best_by_mode=best_by_mode.copy())
-        for mode in improved_modes:
-            if "selection_modes" in cfg:
-                torch.save(
-                    dict(state, selection_mode=mode, best_epe_mm=best_by_mode[mode]), run / f"best_{mode}.pt"
+    selected_epoch = next(
+        (
+            r["epoch"]
+            for r in history
+            if "validation" in r and r["validation"][primary_mode]["epe_mm"] == best_epe
+        ),
+        None,
+    )
+    with TrainingProgress(
+        steps,
+        "Pairs",
+        initial=start_epoch * len(train),
+        history=history,
+        primary=primary_mode,
+        mode=args.progress,
+        interval=args.progress_interval,
+        best=best_epe,
+        best_at=selected_epoch,
+    ) as display:
+        for epoch in range(start_epoch, cfg["epochs"]):
+            began = time.monotonic()
+            model.train()
+            totals, matching_totals, solver_totals = training_totals()
+            order_digest = hashlib.sha256()
+            for position, sample_index in enumerate(rng.permutation(len(train)), 1):
+                before = totals["total"]
+                rates = [group["lr"] for group in optimizer.param_groups]
+                sample = train[int(sample_index)]
+                targets = training_targets(sample, epoch, target_seed)
+                order_digest.update(json.dumps([sample["id"], targets]).encode())
+                train_update(
+                    model,
+                    sample,
+                    geometries[sample["id"]],
+                    targets,
+                    cfg,
+                    device,
+                    optimizer,
+                    scheduler,
+                    loss_fn,
+                    corrector,
+                    totals,
+                    matching_totals,
+                    solver_totals,
                 )
-        if primary_mode in improved_modes:
-            torch.save(state, run / "best.pt")
-        state.update(
-            optimizer=optimizer.state_dict(),
-            scheduler=scheduler.state_dict(),
-            sample_rng=rng.bit_generator.state,
-            torch_rng=torch.get_rng_state(),
-            cuda_rng=torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
-        )
-        atomic_checkpoint(run / "last.pt", state)
-        print(json.dumps(row, ensure_ascii=False, allow_nan=False), flush=True)
+                display.step(
+                    totals["total"] - before,
+                    rates,
+                    epoch=f"{epoch + 1}/{cfg['epochs']}",
+                    video=f"{position}/{len(train)}",
+                )
+            row = dict(
+                epoch=epoch + 1,
+                **{k: v / len(train) for k, v in totals.items()},
+                lora_lr=optimizer.param_groups[0]["lr"],
+                head_lr=optimizer.param_groups[1]["lr"],
+                training_seconds=time.monotonic() - began,
+                sample_order_sha256=order_digest.hexdigest(),
+            )
+            if corrector is not None:
+                row["solver"] = solver_totals
+            if model.head_type == "local_refine":
+                row["matching"] = matching_totals
+            improved_modes = []
+            if (epoch + 1) % cfg["validation_interval"] == 0 or epoch + 1 == cfg["epochs"]:
+                with display.paused():
+                    validation_result = evaluate(
+                        model,
+                        validation,
+                        None,
+                        geometries,
+                        cfg,
+                        device,
+                        modes=("proposal", "safeguarded") if "safeguarded" in selection_modes else None,
+                        **evaluation_options,
+                    )
+                    row["validation"] = validation_result["summary"]
+                    for mode in selection_modes:
+                        epe = row["validation"][mode]["epe_mm"]
+                        if epe < best_by_mode[mode]:
+                            improved_modes.append(mode)
+                            best_by_mode[mode] = epe
+                    best_epe = best_by_mode[primary_mode]
+                    if primary_mode in improved_modes:
+                        selected_epoch = epoch + 1
+                    display.validation(
+                        epoch + 1,
+                        row["validation"][primary_mode]["epe_mm"],
+                        best_epe,
+                        selected_epoch,
+                        improved=primary_mode in improved_modes,
+                    )
+            history.append(row)
+            with (run / "history.jsonl").open("a") as handle:
+                handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+            state = checkpoint_state(model, cfg, epoch + 1, info, best_epe)
+            state.update(selection_mode=primary_mode, best_by_mode=best_by_mode.copy())
+            for mode in improved_modes:
+                if "selection_modes" in cfg:
+                    torch.save(
+                        dict(state, selection_mode=mode, best_epe_mm=best_by_mode[mode]),
+                        run / f"best_{mode}.pt",
+                    )
+            if primary_mode in improved_modes:
+                torch.save(state, run / "best.pt")
+            state.update(
+                optimizer=optimizer.state_dict(),
+                scheduler=scheduler.state_dict(),
+                sample_rng=rng.bit_generator.state,
+                torch_rng=torch.get_rng_state(),
+                cuda_rng=torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
+            )
+            atomic_checkpoint(run / "last.pt", state)
+            if args.progress == "off":
+                print(json.dumps(row, ensure_ascii=False, allow_nan=False), flush=True)
     export_pairwise_models(
         run,
         cfg,
@@ -431,4 +476,5 @@ def run_pairwise(cfg, args):
         primary_mode,
         selection_modes,
         best_by_mode,
+        evaluation_options,
     )

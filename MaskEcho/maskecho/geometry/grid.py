@@ -51,6 +51,44 @@ def track_points(grid, points, image_size=448):
     return points + displacement(grid, points, image_size)
 
 
+def track_sequence(grids, points, image_size=448):
+    """同一起点插值整段位移场。时间和坐标按通道展开，不在不同查询间传递信息。"""
+    if grids.ndim != 4 or grids.shape[1] != 2 or points.ndim != 2 or points.shape[1] != 2:
+        raise ValueError("Expected grids [T,2,H,W] and xy queries [N,2]")
+    shifts = displacement(grids.flatten(0, 1), points, image_size)
+    return points[None] + shifts.reshape(len(points), len(grids), 2).transpose(0, 1)
+
+
+@torch.no_grad()
+def combine_directions(forward, reverse, image_size, sector=None):
+    """将逆向轨迹拉回首帧网格。末帧位置由双向图像估计，不要求回到起点。"""
+    if forward.shape != reverse.shape or forward.ndim != 4 or forward.shape[1] != 2:
+        raise ValueError("Expected equal forward and reverse motion grids")
+    origin = control_coordinates(forward, image_size).unsqueeze(0)
+    bound = image_size - 1
+
+    def sample(fields, points):
+        return F.grid_sample(
+            fields,
+            (points * (2 / bound) - 1).expand(len(fields), -1, -1, -1),
+            padding_mode="border",
+            align_corners=True,
+        )
+
+    # 以正向终点为初猜，求 y + reverse[-1](y) = origin。
+    target = origin + forward[-1:].movedim(1, -1)
+    for _ in range(8):
+        target = origin - sample(reverse[-1:], target).movedim(1, -1)
+    back = sample(reverse, target).flip(0)
+    residual = target - origin + back[:1].movedim(1, -1)
+    valid = ((target >= 0) & (target <= bound)).all(dim=-1)[:, None]
+    if sector is not None:
+        valid &= sample(sector.reshape(1, 1, image_size, image_size).float(), target) > 0.99
+    # 逆映射残差达 1 像素时，逆向权重减半。扇区外只用正向解。
+    weight = 0.5 * valid / (1 + residual.square().sum(dim=-1)[:, None])
+    return forward + weight * (back - back[:1] - forward)
+
+
 def observe_boundary(grid, boundary, distance, valid=None, target_valid=None):
     """普通损失和显式校正共用同一残差、导数与有效性判据。"""
     height, width = distance.shape

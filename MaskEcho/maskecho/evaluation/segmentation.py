@@ -9,6 +9,7 @@ import torch
 from scipy.spatial import cKDTree
 
 from maskecho.geometry.boundaries import sample_boundary, signed_distance
+from maskecho.utils.progress import Progress
 
 
 def boundary_metrics_mm(prediction, target, pixel_to_mm):
@@ -43,34 +44,39 @@ def aggregate(records, key):
 
 
 @torch.inference_mode()
-def validate(model, loader, device, detailed=False):
+def validate(model, loader, device, detailed=False, *, progress="off", progress_interval=30.0):
     model.eval()
     rows = []
-    for batch in loader:
-        images = batch["image"].to(device).float() / 255
-        masks = batch["mask"].to(device)
-        sector = batch["sector"].to(device)
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            prediction = model.predict(images, sector)["mask"]
-        axes = (1, 2, 3)
-        intersection = (prediction & masks).sum(axes)
-        dice = (2 * intersection / (prediction.sum(axes) + masks.sum(axes)).clamp_min(1)).cpu().numpy()
-        for j, index in enumerate(batch["index"].tolist()):
-            meta = loader.dataset.metadata[index]
-            row = dict(
-                id=meta["id"],
-                exam_id=meta["exam_id"],
-                frame_index=meta["frame_index"],
-                dice=float(dice[j]),
-                empty_prediction=not bool(prediction[j].any()),
-            )
-            if detailed:
-                row.update(
-                    boundary_metrics_mm(
-                        prediction[j, 0].cpu().numpy(), masks[j, 0].cpu().numpy(), meta["pixel_to_mm"]
-                    )
+    desc = "Export segmentation" if detailed else "Validate segmentation"
+    with Progress(
+        len(loader.dataset), desc, unit="frame", mode=progress, interval=progress_interval, multiline=True
+    ) as display:
+        for batch in loader:
+            images = batch["image"].to(device).float() / 255
+            masks = batch["mask"].to(device)
+            sector = batch["sector"].to(device)
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                prediction = model.predict(images, sector)["mask"]
+            axes = (1, 2, 3)
+            intersection = (prediction & masks).sum(axes)
+            dice = (2 * intersection / (prediction.sum(axes) + masks.sum(axes)).clamp_min(1)).cpu().numpy()
+            for j, index in enumerate(batch["index"].tolist()):
+                meta = loader.dataset.metadata[index]
+                row = dict(
+                    id=meta["id"],
+                    exam_id=meta["exam_id"],
+                    frame_index=meta["frame_index"],
+                    dice=float(dice[j]),
+                    empty_prediction=not bool(prediction[j].any()),
                 )
-            rows.append(row)
+                if detailed:
+                    row.update(
+                        boundary_metrics_mm(
+                            prediction[j, 0].cpu().numpy(), masks[j, 0].cpu().numpy(), meta["pixel_to_mm"]
+                        )
+                    )
+                rows.append(row)
+            display.update(len(images), Dice=f"{aggregate(rows, 'dice'):.2%}")
     result = dict(
         dice_exam=aggregate(rows, "dice"),
         frames=len(rows),

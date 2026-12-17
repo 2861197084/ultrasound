@@ -16,12 +16,85 @@ from maskecho.geometry.observations import (
     sample_observations,
     wall_observation,
 )
-from maskecho.losses.motion import MotionLoss, temporal_deformation_loss
+from maskecho.losses.motion import MotionLoss, temporal_deformation_loss, wall_arc_loss
+from maskecho.models.fusion import FEATURES, fuse_motion
 from maskecho.training import step as cycle_step
+from maskecho.training.fusion import fit_coefficients, mask_equations
+from maskecho.training.sampling import cycle_order, training_exam_subset
 from maskecho.training.step import sequence_update
 
 
 class CycleTrainingTests(unittest.TestCase):
+    def test_mask_fusion_uses_only_regions_and_recovers_translation(self):
+        mask = np.zeros((180, 180), bool)
+        mask[35:145, 30:48] = mask[35:145, 121:139] = mask[30:48, 30:139] = True
+        moved = np.roll(mask, (-6, 4), axis=(0, 1))
+        sample = dict(masks=np.stack((mask, moved))[:, None], sector_mask=np.ones_like(mask))
+        network = torch.zeros(2, 2, 7, 7)
+        network[1] = torch.tensor([4.0, -6.0])[:, None, None]
+        texture = torch.zeros(2, 2, 13, 13)
+        texture[1] = network[1, :, :1, :1] * 0.8
+        equations = mask_equations(texture, network, sample)
+        self.assertEqual(len(equations), 2)
+        solution = fit_coefficients(equations, ridge=0.05)
+        prediction = fuse_motion(texture, network, solution["coefficients"])
+        self.assertFalse(prediction[0].any())
+        self.assertLess(solution["objective"][-1], solution["objective"][0])
+        self.assertLess((prediction[1] - network[1, :, :1, :1]).abs().max(), 0.5)
+        self.assertEqual(len(solution["coefficients"]), len(FEATURES))
+        only = fit_coefficients(equations, ridge=0.05, texture_only=True)
+        self.assertEqual(only["coefficients"][4:], [0.0] * 4)
+        self.assertEqual(only["fitted_features"], list(FEATURES[:4]))
+        self.assertLess(only["objective"][-1], only["objective"][0])
+        with self.assertRaises(ValueError):
+            fit_coefficients(equations, ridge=0)
+        with self.assertRaises(ValueError):
+            fuse_motion(texture, network, solution["coefficients"][:-1])
+
+    def test_mask_arc_follows_translation_and_constrains_only_the_tangent(self):
+        mask = np.zeros((180, 180), bool)
+        mask[35:145, 30:48] = mask[35:145, 121:139] = True
+        mask[30:48, 30:139] = True
+        moved = np.roll(mask, (-6, 4), axis=(0, 1))
+        sample = dict(masks=np.stack((mask, moved))[:, None], sector_mask=np.ones_like(mask))
+        observations = sample_observations(sample, include_arc=True)
+        arcs = torch.from_numpy(np.stack([obs["wall_arc"] for obs in observations]))
+        self.assertLess(arcs[0, 0, 0], arcs[0, -1, 0])
+        shift = torch.tensor([4.0, -6.0])
+        torch.testing.assert_close(arcs[1] - arcs[0], shift.expand_as(arcs[0]), atol=2e-5, rtol=0)
+        grids = torch.zeros(2, 2, 5, 5)
+        grids[1] = shift[:, None, None]
+        self.assertLess(wall_arc_loss(grids, arcs, 180), 1e-8)
+        grids.zero_().requires_grad_()
+        wall_arc_loss(grids, arcs, 180).backward()
+        self.assertFalse(grids.grad[0].any())
+        self.assertGreater(grids.grad[1].norm(), 0)
+        straight = torch.tensor([[[20.0, 40.0], [60.0, 40.0], [100.0, 40.0]]]).repeat(2, 1, 1)
+        straight[1, :, 1] += 10
+        self.assertEqual(wall_arc_loss(grids, straight, 180).item(), 0)
+        with self.assertRaises(ValueError):
+            sample_observations(dict(sample, mask_semantics="lv_cavity"), include_arc=True)
+
+    def test_nested_exam_subsets_preserve_whole_exams_and_full_update_budget(self):
+        rows = [dict(split="train", fold=i % 3, exam_id=f"e{i}", id=i) for i in range(12)]
+        rows.append(dict(rows[1], id=12))
+        small, medium, full = [training_exam_subset(rows, n, 17) for n in (3, 6, 12)]
+        self.assertEqual(full, rows)
+        self.assertEqual({r["fold"] for r in small}, {0, 1, 2})
+        self.assertTrue(all(r in medium for r in small))
+        for subset in (small, medium, full):
+            self.assertEqual(rows[1] in subset, rows[-1] in subset)
+            order = cycle_order(len(subset), len(rows), np.random.default_rng(12))
+            self.assertEqual(len(order), len(rows))
+            self.assertEqual(sorted(order[: len(subset)]), list(range(len(subset))))
+            self.assertLessEqual(np.ptp(np.bincount(order)), 1)
+        self.assertEqual(order, np.random.default_rng(12).permutation(len(rows)).tolist())
+        for invalid in (rows + [dict(rows[0], split="test")], rows + [dict(rows[0], fold=1)]):
+            with self.assertRaisesRegex(ValueError, "one fold"):
+                training_exam_subset(invalid, 3, 17)
+        with self.assertRaisesRegex(ValueError, "training exams"):
+            training_exam_subset(rows, 13, 17)
+
     def test_contour_labels_do_not_create_area_supervision(self):
         size = 32
         objective = MotionLoss(dict(boundary=0.01, bending=0.001, outside=0.01), size=size)

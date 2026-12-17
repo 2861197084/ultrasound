@@ -1,0 +1,2 @@
+numpy==2.2.6
+scikit-image==0.24.0

@@ -6,21 +6,83 @@ import unittest
 import numpy as np
 import torch
 
-from maskecho.evaluation.cycle import cycle_metrics
+from maskecho.evaluation.cycle import cycle_metrics, patch_stage_metrics
 from maskecho.evaluation.external import evaluate_external
 from maskecho.evaluation.metrics import (
     deformation_metrics,
     directional_metrics,
     error_metrics,
 )
+from maskecho.evaluation.region import contour_queries, rasterize, region_metrics
 from maskecho.evaluation.statistics import (
     aggregate_videos,
     factorial_interaction,
     paired_intervals,
 )
+from maskecho.geometry.grid import track_points, track_sequence
+
+
+class ExternalRegionTests(unittest.TestCase):
+    def test_hmc_multiple_rings_and_empty_prediction_penalty(self):
+        mask = np.zeros((224, 224), bool)
+        mask[30:150, 20:95] = True
+        mask[74:110, 40:60] = False
+        mask[165:175, 180:192] = True
+        points, lengths = contour_queries(mask)
+        np.testing.assert_array_equal(lengths, [128, 16, 16])
+        restored = rasterize(points, lengths, mask.shape)
+        self.assertFalse(restored[80, 51])
+        self.assertTrue(restored[171, 185])
+        self.assertGreater(region_metrics(restored, mask)[0], 0.99)
+        self.assertEqual(region_metrics(mask, mask), (1.0, 0.0))
+        empty = rasterize(points + 300, lengths, mask.shape)
+        self.assertEqual(region_metrics(empty, mask)[0], 0.0)
+        self.assertAlmostEqual(region_metrics(empty, mask)[1], 223 * np.sqrt(2))
+
+    def test_sequence_projection_is_independent_of_other_queries_and_frame_count(self):
+        grids = torch.randn(9, 2, 29, 29)
+        grids[0].zero_()
+        points = torch.rand(135, 2) * 447
+        result = track_sequence(grids, points[2::5])
+        original = torch.stack([track_points(grid, points) for grid in grids])[:, 2::5]
+        torch.testing.assert_close(result, original, atol=0, rtol=0)
+        torch.testing.assert_close(result[0], points[2::5], atol=0, rtol=0)
 
 
 class CycleMetricTests(unittest.TestCase):
+    def test_patch_stage_errors_use_only_visible_midwall_and_strict_axis_thresholds(self):
+        # 中层第一点有效三次，另一点起点无效，不应进入位移四分位数或任何分母。
+        px = np.zeros((4, 3, 2))
+        px[:, :, 0] = np.array([0, 6, 12, 13])[:, None] * np.array([10, 1, 10])
+        valid = np.ones((4, 3), bool)
+        valid[0, 2] = False
+        reference = dict(
+            points_px=px,
+            points_mm=px / 2,
+            frame_indices=np.array([0, 1, 3, 4]),
+            wall_layer=np.array([1, 2, 2]),
+            in_sector=valid,
+        )
+        sample = dict(
+            id="sample",
+            exam_id="exam",
+            images=np.zeros((5, 1, 32, 32), np.uint8),
+            pixel_to_mm=np.diag([0.5, 0.5, 1.0]),
+        )
+        pairwise = torch.zeros(5, 2, 3, 3)
+        coarse = pairwise.clone()
+        coarse[1:, 0] = 8
+        final = pairwise.clone()
+        final[:, 0] = torch.tensor([0, 6, 20, 12, 13])[:, None, None]
+        metrics = patch_stage_metrics(dict(pairwise=pairwise, coarse=coarse, final=final), reference, sample)
+        strata = metrics["strata"]
+        self.assertEqual(strata["pairwise/full"]["positions"], 3)
+        self.assertAlmostEqual(strata["pairwise/full"]["outside_6px"], 2 / 3)
+        self.assertAlmostEqual(strata["pairwise/full"]["outside_12px"], 1 / 3)
+        self.assertEqual(strata["pairwise/displacement_q4"]["epe_mm"], 6.5)
+        self.assertEqual(strata["coarse/displacement_q4"]["outside_6px"], 0)
+        self.assertEqual(strata["final/full"]["epe_mm"], 0)
+
     def test_directional_errors_use_open_contour_neighbors_and_energy(self):
         contour = np.array([(x, y) for y in range(5) for x in range(3)], np.float64)
         reference = np.stack([contour + [t * 0.1, 0.0] for t in range(3)])
@@ -129,11 +191,17 @@ class CycleMetricTests(unittest.TestCase):
         self.assertEqual(q4["epe_mm"], 3.0)
 
         class Dataset(list):
+            name = "Synthetic CAMUS"
             variant = "clean"
 
         class IdentityTracker:
             def __call__(self, video, query, sector, **kwargs):
-                return dict(points=query[None].expand(len(video), -1, -1))
+                if len(query) != 1:
+                    raise AssertionError("Expected only the midwall point")
+                return dict(
+                    points=query[None].expand(len(video), -1, -1),
+                    initial_grids=query.new_zeros(len(video), 2, 2, 2),
+                )
 
         external = dict(
             sample,

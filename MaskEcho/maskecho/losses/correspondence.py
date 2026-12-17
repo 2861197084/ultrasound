@@ -7,8 +7,8 @@ import math
 import torch
 from torch.nn import functional as F
 
-from maskecho.augmentation.correspondence import augmentation_rng, synthetic_pair
-from maskecho.geometry.grid import displacement
+from maskecho.augmentation.correspondence import augmentation_rng, synthetic_clip, synthetic_pair
+from maskecho.geometry.grid import displacement, track_sequence
 from maskecho.geometry.observations import matching_roi
 from maskecho.models.refinement import sample_batched_features
 
@@ -46,6 +46,32 @@ def prediction_objective(stages, source_points, target_points, image_size, *, su
         queries=len(source),
         stage_epe_px=[float(error.detach().norm(dim=-1).mean()) for error in errors],
         stage_loss=[float(value.detach()) for value in losses],
+    )
+
+
+def image_motion_loss(model, sample, cfg, device, update_index):
+    """只接收训练底图和由灰度估计的视野。跨队列的第 k 次更新用同一随机形变。"""
+    size = cfg["image_size"]
+    image = torch.as_tensor(sample["image"], device=device).float()[None, None] / 255
+    sector = torch.as_tensor(sample["sector_mask"], device=device).float()[None, None]
+    image = F.interpolate(image, size=size, mode="bilinear", align_corners=False)
+    sector = F.interpolate(sector, size=size, mode="nearest").bool()
+    seed, rng = augmentation_rng(cfg["seed"], update_index, "image_motion")
+    video, common, tracks, error = synthetic_clip(image, sector, rng, cfg["image_motion"])
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        output = model.forward_sequence(video, common, encode_chunk_size=cfg["encode_chunk_size"])
+    grids = output["grids"].float()
+    if len(grids) != len(video) or not torch.isfinite(grids).all() or grids[0].count_nonzero():
+        raise ValueError("Expected finite synthetic sequence grids with identity at the query frame")
+    # 只在损失中插值起点，真实或合成的点坐标均不进入网络前向。
+    predicted = track_sequence(grids[1:], tracks[0], size)
+    loss = F.smooth_l1_loss(predicted, tracks[1:], beta=1.0) / (size - 1)
+    return loss, dict(
+        frame=sample["frame"],
+        augmentation_seed=seed,
+        queries=len(tracks[0]),
+        max_roundtrip_px=error,
+        synthetic_epe_px=float((predicted.detach() - tracks[1:]).norm(dim=-1).mean()),
     )
 
 

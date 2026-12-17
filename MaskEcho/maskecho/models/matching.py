@@ -6,18 +6,20 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from maskecho.geometry.grid import control_coordinates
+from maskecho.geometry.grid import combine_directions, control_coordinates
+from maskecho.geometry.speckle import fit_motion
 from maskecho.models.backbone import (
     build_backbone,
     build_local_encoder,
     encode_descriptors,
 )
+from maskecho.models.fusion import fuse_motion
 from maskecho.models.refinement import (
     LocalRefinement,
     sample_batched_features,
     sample_features,
 )
-from maskecho.models.temporal import BidirectionalTemporalHead
+from maskecho.models.temporal import BidirectionalTemporalHead, PatchCorrelationHead
 
 
 class MotionProposal(nn.Module):
@@ -102,13 +104,20 @@ class MotionProposal(nn.Module):
             else None
         )
         temporal_head = cfg.get("temporal_head", "none")
-        if temporal_head not in ("none", "bidirectional_gru"):
+        if temporal_head == "patch_correlation":
+            if not cfg.get("sequence_mode") or cfg.get("temporal_sampling") != "trajectory":
+                raise ValueError("Patch correlation requires full sequences and trajectory sampling")
+            self.temporal = PatchCorrelationHead(
+                hidden_channels=cfg.get("temporal_hidden", 64),
+                pyramid=cfg.get("patch_pyramid", False),
+                smoothing=cfg.get("patch_smoothing", False),
+            )
+        elif temporal_head == "bidirectional_gru":
+            self.temporal = BidirectionalTemporalHead(hidden_channels=cfg.get("temporal_hidden", 64))
+        elif temporal_head == "none":
+            self.temporal = None
+        else:
             raise ValueError(f"Unknown temporal head: {temporal_head}")
-        self.temporal = (
-            BidirectionalTemporalHead(hidden_channels=cfg.get("temporal_hidden", 64))
-            if temporal_head == "bidirectional_gru"
-            else None
-        )
         # 新参数最后创建；零初始化使候选与两次粗尺度细化的起始预测完全一致。
         self.fine_projection = (
             nn.Conv2d(64, 128, 1, bias=False) if refinement_features == "stride4_residual" else None
@@ -248,7 +257,7 @@ class MotionProposal(nn.Module):
         return_features=False,
         return_components=False,
     ):
-        """全部图像 → 全部时刻的 ED 位移；分块仅用于图像编码。
+        """全部图像 → 全部时刻的 ED 位移。训练可分批处理同一视频的独立帧对。
 
         输入为归一化 float [T,1,448,448]；时间戳单位为秒。返回 grids，
         return_features=True 时另返回用于训练校准的 local_features。
@@ -271,6 +280,9 @@ class MotionProposal(nn.Module):
         if (differences <= 0).any():
             raise ValueError("Timestamps must strictly increase")
         rematerialize = self.training and self.cfg.get("activation_checkpointing", False)
+        frame_batch = self.cfg.get("train_frame_batch", 1) if self.training else 1
+        if frame_batch > 1:
+            encode_chunk_size = frame_batch
         parts = [
             (
                 checkpoint(self.encode, video[start : start + encode_chunk_size], use_reentrant=False)
@@ -280,12 +292,48 @@ class MotionProposal(nn.Module):
             for start in range(0, len(video), encode_chunk_size)
         ]
         features = tuple(torch.cat([part[i] for part in parts]) for i in range(len(parts[0])))
+        result = self._from_reference(
+            video, sector, timestamps, features, frame_batch, rematerialize, return_components
+        )
+        if return_features:
+            result["local_features"] = features[1]
+        if self.cfg.get("motion_bidirectional"):
+            if self.training or not self.cfg.get("motion_fit"):
+                raise ValueError("Bidirectional registration requires inference with motion fitting")
+            # 整段只编码一次，逆序时更换匹配参考帧，保留真实帧间隔。
+            reverse = self._from_reference(
+                video.flip(0),
+                sector,
+                timestamps[-1] - timestamps.flip(0),
+                tuple(x.flip(0) for x in features),
+                1,
+                False,
+                False,
+            )
+            if return_components:
+                result["forward_grids"] = result["grids"]
+            with torch.autocast(device_type=video.device.type, enabled=False):
+                result["grids"] = combine_directions(
+                    result["grids"].float(), reverse["grids"].float(), video.shape[-1], sector
+                )
+        return result
+
+    def _from_reference(
+        self, video, sector, timestamps, features, frame_batch, rematerialize, return_components
+    ):
+        """已编码的一段序列按给定顺序匹配，始终以序列的第一帧为参考。"""
         source = tuple(value[:1] for value in features)
         adjacent = self.cfg.get("refinement_context", "ed") == "ed_adjacent"
         grids = [video.new_zeros(1, 2, *self.nodes.shape[:2], dtype=torch.float32)]
-        for t in range(1, len(video)):
-            target = tuple(value[t : t + 1] for value in features)
-            arguments = (source, target, sector, 1) if adjacent else (source, target, sector)
+        for t in range(1, len(video), frame_batch):
+            target = tuple(value[t : t + frame_batch] for value in features)
+            count = len(target[0])
+            reference, support = source, sector
+            if count > 1:
+                reference = tuple(value.expand(count, *value.shape[1:]) for value in source)
+                if sector is not None:
+                    support = sector.expand(count, -1, -1, -1)
+            arguments = (reference, target, support, 1) if adjacent else (reference, target, support)
             grids.append(
                 checkpoint(self.decode, *arguments, use_reentrant=False)
                 if rematerialize
@@ -308,25 +356,58 @@ class MotionProposal(nn.Module):
             )
         pairwise_grids = grids
         temporal_inputs = None
+        coarse_grids = None
         residual = torch.zeros_like(grids)
         if self.temporal is not None:
-            if temporal_sampling == "trajectory":
-                # 隐状态仍索引 ED 节点；只沿帧对提议读取特征，不经采样坐标回传。
-                positions = self.nodes[None] + pairwise_grids.detach().permute(0, 2, 3, 1)
-                local = sample_batched_features(features[1], positions, 8)
-            else:
-                local = sample_features(features[1], self.nodes, 8)
             duration = (timestamps[-1] - timestamps[0]).clamp_min(1e-6)
             phase = (timestamps - timestamps[0]) / duration
-            intervals = torch.cat((timestamps.new_zeros(1), differences)) / duration
+            intervals = torch.cat((timestamps.new_zeros(1), timestamps.diff())) / duration
             times = torch.stack((phase, intervals), dim=1)[..., None, None].expand(-1, -1, *grids.shape[-2:])
-            temporal_inputs = torch.cat((local, grids / 447, times), dim=1)
-            residual = self.temporal(temporal_inputs)
+            if isinstance(self.temporal, PatchCorrelationHead):
+                residual, temporal_inputs, coarse_grids = self.temporal.refine(
+                    video, self.nodes, pairwise_grids, sector, times
+                )
+            else:
+                if self.cfg.get("temporal_sampling", "fixed") == "trajectory":
+                    # 隐状态仍索引 ED 节点；只沿帧对提议读取特征，不经采样坐标回传。
+                    positions = self.nodes[None] + pairwise_grids.detach().permute(0, 2, 3, 1)
+                    local = sample_batched_features(features[1], positions, 8)
+                else:
+                    local = sample_features(features[1], self.nodes, 8)
+                temporal_inputs = torch.cat((local, grids / 447, times), dim=1)
+                residual = self.temporal(temporal_inputs)
             grids = torch.cat((grids[:1] * 0, grids[1:] + residual[1:]))
+        network_grids = grids
+        texture_grids = None
+        if self.cfg.get("motion_fit"):
+            if self.training:
+                raise ValueError("Motion fitting is inference-only")
+            probability = None
+            if self.cfg.get("motion_wall_checkpoint"):
+                support = torch.ones_like(video[:1], dtype=torch.bool) if sector is None else sector
+                probability = self.wall_model.predict(video[:1], support)["probability"]
+            with torch.autocast(device_type=video.device.type, enabled=False):
+                grids = fit_motion(
+                    video,
+                    sector,
+                    timestamps,
+                    grids,
+                    wall_probability=probability,
+                    wall_normal=self.cfg.get("motion_wall_normal", False),
+                    wall_stage=self.cfg.get("motion_wall_stage"),
+                    **self.cfg["motion_fit"],
+                )
+                if "fusion_coefficients" in self.cfg:
+                    texture_grids = grids
+                    grids = fuse_motion(grids, network_grids, self.cfg["fusion_coefficients"])
         result = dict(grids=grids)
-        if return_features:
-            result["local_features"] = features[1]
         if return_components:
+            if self.cfg.get("motion_fit"):
+                result["network_grids"] = network_grids
+            if texture_grids is not None:
+                result["texture_grids"] = texture_grids
+            if coarse_grids is not None:
+                result["patch_coarse_grids"] = coarse_grids
             result.update(
                 pairwise_grids=pairwise_grids,
                 temporal_inputs=temporal_inputs,

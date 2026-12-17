@@ -10,14 +10,14 @@ import numpy as np
 from scipy.io import savemat
 
 from maskecho.data.datasets import SparseMaskDataset, ThreeMaskDataset
-from maskecho.data.echoxflow import export_phase_indices
+from maskecho.data.echoxflow import contour_paths, export_phase_indices, is_consensus_a4c
 from maskecho.data.phases import (
     InvalidSample,
     align_times,
     select_cycle_phases,
     select_phases,
 )
-from maskecho.data.synthetic_camus import SyntheticCAMUSDataset
+from maskecho.data.simulations import SyntheticCAMUSDataset, _cartesian_sample
 from maskecho.geometry.coordinates import (
     m_to_pixels,
     m_to_raw,
@@ -40,6 +40,43 @@ def contours(radii):
 
 
 class DataContractTests(unittest.TestCase):
+    def test_view_requires_two_matching_predictions(self):
+        row = dict(skip_reason="", echoprime_top1="A4C", echofine_top1="a4ch-lv")
+        self.assertTrue(is_consensus_a4c(row))
+        self.assertFalse(is_consensus_a4c(dict(row, echoprime_top1="A2C")))
+        self.assertFalse(is_consensus_a4c(dict(row, echofine_top1="a3ch-lv")))
+        self.assertFalse(is_consensus_a4c(dict(row, skip_reason="invalid")))
+
+    def test_panel_mapping_follows_annotation_instead_of_sequence_number(self):
+        frame = {
+            "arrays/recording_id": "video",
+            "arrays/recording_zarr_path": "movie.zarr",
+            "arrays/array_path": "data/2d_brightness_mode",
+        }
+        times = {"arrays/array_path": "timestamps/2d_brightness_mode"}
+        annotation = dict(
+            kind="aps_contour",
+            target=dict(semantic_id="seq03"),
+            target_data=dict(
+                recording_id="video",
+                recording_zarr_path="movie.zarr",
+                array_path=frame["arrays/array_path"],
+                timestamps_array_path=times["arrays/array_path"],
+            ),
+            links=dict(point_correspondence="same_sample_index"),
+            value=dict(zarr_path="annotations/seq03_contour"),
+            time=dict(zarr_path="timestamps/seq03_contour"),
+        )
+        manifest = dict(annotation_document_id="doc", annotations=[annotation])
+        self.assertEqual(
+            contour_paths(manifest, "doc", "seq03", frame, times),
+            ("annotations/seq03_contour", "timestamps/seq03_contour"),
+        )
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            contour_paths(manifest, "doc", "seq01", frame, times)
+        with self.assertRaisesRegex(ValueError, "different frame"):
+            contour_paths(manifest, "doc", "seq03", frame, {"arrays/array_path": "wrong"})
+
     def test_phase_metadata_is_separate_from_mask_positions_and_references(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -385,6 +422,39 @@ class SyntheticCAMUSDataTests(unittest.TestCase):
                 stream.write(b"changed")
             with self.assertRaisesRegex(ValueError, "checksum"):
                 dataset[0]
+
+    def test_vendor_simulation_preserves_missing_outer_points_without_masking_the_midwall(self):
+        frames = np.full((5, 7, 3), 127, dtype=np.uint8)
+        mesh = np.zeros((180, 3, 3))
+        mesh[:, 0, :] = 0.004
+        mesh[:, 2, :] = 0.001
+        mesh[1, :, 1] = np.nan
+        x, z = np.arange(7) / 1000, np.arange(5) / 1000
+
+        def sample():
+            return _cartesian_sample(
+                frames,
+                mesh,
+                x,
+                z,
+                7,
+                video_id="vendor/lcx",
+                group="lcx",
+                es=None,
+                source=dict(source_file="sim.zip", motion="lcx"),
+            )
+
+        result = sample()
+        self.assertFalse(result["in_sector"][1, 1])
+        self.assertTrue(result["in_sector"][:, 72:108].all())
+        self.assertIsNone(result["es_index"])
+        self.assertEqual(result["preprocessing"]["missing_reference_positions"], 1)
+        np.testing.assert_allclose(result["points_mm"][0, 72], [4, 1])
+        np.testing.assert_allclose(result["points_px"][0, 72], [4, 2])
+        self.assertEqual(result["images"][1, 0, 2, 4], 127)
+        mesh[72, :, 1] = np.nan
+        with self.assertRaisesRegex(ValueError, "missing"):
+            sample()
 
 
 if __name__ == "__main__":

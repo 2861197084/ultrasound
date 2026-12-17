@@ -24,6 +24,10 @@ def initialize_sequence_from_checkpoint(model, path, info):
         "training_image_range", "full_cycle"
     ):
         raise ValueError("Warm-start mismatch: training_image_range")
+    if previous["config"].get("temporal_head") == "patch_correlation":
+        for option in ("patch_pyramid", "patch_smoothing"):
+            if previous["config"].get(option, False) != info["config"].get(option, False):
+                raise ValueError(f"Warm-start mismatch: {option}")
     saved = torch.load(path, map_location="cpu", weights_only=False)
     if saved["config"] != previous["config"] or saved["backbone_sha256"] != info["backbone_sha256"]:
         raise ValueError("Warm-start checkpoint does not match its run metadata")
@@ -48,9 +52,10 @@ def initialize_sequence_from_checkpoint(model, path, info):
         ):
             raise ValueError("Paired warp requires an unaugmented common start with identical model and data")
     progress = saved["progress"]
-    count = len(info["train_records"])
+    count = info.get("updates_per_epoch", len(info["train_records"]))
     if (
-        progress["epoch"] < 1
+        previous.get("updates_per_epoch", len(info["train_records"])) != count
+        or progress["epoch"] < 1
         or saved["epoch"] != progress["epoch"]
         or progress["position"] != len(progress["order"])
         or len(progress["order"]) != count
@@ -100,7 +105,7 @@ def initialize_sequence_from_checkpoint(model, path, info):
 
 
 def initialize_pretrained_sequence(model, path, info):
-    """跨数据集只迁移匹配结构的权重；数据身份和优化器不沿用预训练。"""
+    """只迁移匹配结构的权重，重置优化器并核对留出集、选模记录和模型配置。"""
     path = Path(path).resolve()
     previous = json.loads((path.parent / "run.json").read_text())
     saved = torch.load(path, map_location="cpu", weights_only=False)
@@ -113,29 +118,43 @@ def initialize_pretrained_sequence(model, path, info):
         saved["config"] != previous["config"]
         or saved["backbone_sha256"] != info["backbone_sha256"]
         or saved["data_fingerprint"] != previous["data_fingerprint"]
+        or saved.get("audited_target_fingerprint") != previous.get("audited_target_fingerprint")
     ):
         raise ValueError("Pretrained checkpoint does not match its run metadata")
+    if previous.get("audited_target_fingerprint") != info["data_fingerprint"]:
+        raise ValueError("Pretraining isolation audit used a different target cohort")
     selection_mode = saved["config"].get("selection_mode", "last")
     completed_updates = saved["global_step"]
+    if selection_mode == "last" and completed_updates != saved["config"]["max_steps"]:
+        raise ValueError("Pretrained initialization requires the completed fixed update budget")
+    selection_path = path.parent / "selection.json"
+    if not selection_path.is_file():
+        raise ValueError("Pretrained initialization requires a completed pretraining selection record")
+    selection = json.loads(selection_path.read_text())
+    if (
+        selection.get("completed") is not True
+        or selection.get("selection") != selection_mode
+        or selection.get("checkpoint") != path.name
+        or selection.get("checkpoint_sha256") != sha256(path)
+    ):
+        raise ValueError("Pretrained selection record does not match the completed stage and checkpoint")
     if selection_mode == "last":
-        if saved["global_step"] != saved["config"]["max_steps"]:
-            raise ValueError("Pretrained initialization requires the completed fixed update budget")
+        if selection.get("updates") != completed_updates:
+            raise ValueError("Pretrained final checkpoint differs from the completed selection")
+        if "image_source" in saved["config"] and (
+            selection.get("annotation_exposures") != 0
+            or selection.get("unique_video_records") != len(previous["train_records"])
+            or selection.get("data_coverage", {}).get("complete") is not True
+        ):
+            raise ValueError("Image pretraining requires coverage of every selected video without labels")
     elif selection_mode == "validation_best":
-        selection_path = path.parent / "selection.json"
-        if not selection_path.is_file():
-            raise ValueError("Pretrained initialization requires a completed pretraining selection record")
-        selection = json.loads(selection_path.read_text())
         completed_updates = selection["updates"]
         selection_minimum = saved["config"].get(
             "selection_min_steps",
             saved["config"]["min_steps"] if saved["config"].get("require_full_coverage", False) else 0,
         )
         if (
-            selection.get("completed") is not True
-            or selection.get("selection") != selection_mode
-            or selection["checkpoint"] != path.name
-            or selection["checkpoint_sha256"] != sha256(path)
-            or selection["best_step"] != saved["global_step"]
+            selection["best_step"] != saved["global_step"]
             or selection["best_epe_mm"] != saved["best_epe_mm"]
             or not selection_minimum
             <= saved["global_step"]
@@ -183,6 +202,9 @@ def initialize_pretrained_sequence(model, path, info):
         correlation_temperature=None,
         motion_head="direct",
         temporal_head="none",
+        temporal_hidden=64,
+        patch_pyramid=False,
+        patch_smoothing=False,
         refinement_steps=1,
         refinement_features="stride8",
         refinement_context="ed",

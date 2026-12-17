@@ -8,6 +8,10 @@ from pathlib import Path
 
 import numpy as np
 
+from maskecho.utils.experiment import ROOT, sha256
+
+PROTOCOL = ROOT / "configs/data/echoxflow_cycle_protocol.json"
+
 TRAINING_FIELDS = frozenset(
     (
         "images",
@@ -25,12 +29,34 @@ TRAINING_FIELDS = frozenset(
 )
 
 
+def load_echo_manifest(root):
+    """直接使用缓存时也检查正式版名单，无需在训练接口打开点参考文件。"""
+    manifest = json.loads((Path(root) / "manifest.json").read_bytes())
+    source = manifest.get("provenance", {})
+    if "data_revision" in source.get("config", {}) or "protocol_sha256" in source or "source_files" in source:
+        if source.get("protocol_sha256") != sha256(PROTOCOL):
+            raise ValueError("Prepared EchoXFlow data uses a different comparison protocol")
+        fingerprint = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+        if not source.get("config", {}).get("data_revision") or manifest.get("fingerprint") != fingerprint:
+            raise ValueError("EchoXFlow cache provenance changed")
+        splits = {split: [] for split in source["split_ids_sha256"]}
+        for record in manifest["records"]:
+            if record["split"] not in splits:
+                raise ValueError(f"Unknown EchoXFlow split: {record['split']}")
+            splits[record["split"]].append(record["id"])
+        for split, ids in splits.items():
+            expected = source["split_ids_sha256"][split]
+            if hashlib.sha256(json.dumps(ids).encode()).hexdigest() != expected:
+                raise ValueError(f"EchoXFlow split differs from the frozen video list: {split}")
+    return manifest
+
+
 class SparseMaskDataset:
     """返回 NumPy 数组；B 方案可截取训练图像前缀，不改 mask 或访问评估参考。"""
 
     def __init__(self, root, split="train", image_range="full_cycle", include_phase_indices=False):
         self.root = Path(root)
-        manifest = json.loads((self.root / "manifest.json").read_text())
+        manifest = load_echo_manifest(self.root)
         if manifest["schema"] not in (1, 2) or split not in ("train", "validation", "test"):
             raise ValueError("Unsupported data schema or split")
         self.mask_count = manifest.get("provenance", {}).get("config", {}).get("mask_count", 3)
@@ -98,7 +124,7 @@ class SparseMaskDataset:
 
 
 class ThreeMaskDataset(SparseMaskDataset):
-    """保留早期帧对与几何分割入口的三张标注协议。"""
+    """保留早期帧对入口的三张标注协议。"""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -111,7 +137,7 @@ class ReferenceDataset:
 
     def __init__(self, root, split="validation"):
         self.root = Path(root)
-        manifest = json.loads((self.root / "manifest.json").read_text())
+        manifest = load_echo_manifest(self.root)
         if manifest["schema"] not in (1, 2) or split not in ("train", "validation", "test"):
             raise ValueError("Unsupported data schema or split")
         self.records = [r for r in manifest["records"] if r["split"] == split]

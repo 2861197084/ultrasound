@@ -9,8 +9,9 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import binary_erosion
 
-from maskecho.data.datasets import ThreeMaskDataset
+from maskecho.data.datasets import SparseMaskDataset
 from maskecho.utils.experiment import write_json
+from maskecho.utils.progress import Progress
 
 
 def prediction_overlay(image, prediction, truth=None):
@@ -24,15 +25,16 @@ def prediction_overlay(image, prediction, truth=None):
 
 
 @torch.inference_mode()
-def render_validation(model, data_root, cfg, run, device):
-    """六段固定随机验证视频；每帧预测，真实标注仅在三帧显示。"""
-    dataset = ThreeMaskDataset(data_root, "validation")
+def render_validation(model, data_root, cfg, run, device, *, progress="off", progress_interval=30.0):
+    """固定随机验证视频，逐帧预测，仅在标注时刻显示参考区域。"""
+    dataset = SparseMaskDataset(data_root, "validation")
     chosen = np.random.default_rng(cfg["seed"]).choice(len(dataset), cfg["preview_videos"], replace=False)
     directory = run / "review"
     directory.mkdir(exist_ok=True)
     font = ImageFont.truetype("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 16)
     posters, selection = [], []
-    for number, index in enumerate(chosen, 1):
+    display = Progress(len(chosen), "Render previews", mode=progress, interval=progress_interval)
+    for number, index in enumerate(display.track(chosen), 1):
         sample = dataset[int(index)]
         predictions = []
         for start in range(0, len(sample["images"]), cfg["batch_size"]):
@@ -53,11 +55,11 @@ def render_validation(model, data_root, cfg, run, device):
             draw.text(
                 (8, 24),
                 f"帧 {frame}/{len(predictions) - 1} · {elapsed:.0f} ms · "
-                + ("有三帧真值" if frame in labels else "无真值"),
+                + ("有参考区域" if frame in labels else "无参考区域"),
                 font=font,
                 fill="black",
             )
-            draw.text((8, 46), "青：预测；黄：真实 mask（仅三个时刻）", font=font, fill="black")
+            draw.text((8, 46), "青色为预测，黄色为参考区域", font=font, fill="black")
             frames.append(panel)
         intervals = np.diff(sample["timestamps"]) * 4000  # 四分之一速度
         durations = np.r_[intervals, intervals[-1]].clip(40, 1000).astype(int).tolist()
@@ -68,13 +70,13 @@ def render_validation(model, data_root, cfg, run, device):
             duration=durations,
             loop=0,
         )
-        poster = Image.new("RGB", (448 * 3, 520), "white")
+        poster = Image.new("RGB", (448 * dataset.mask_count, 520), "white")
         for col, frame in enumerate(sample["mask_frame_indices"]):
             poster.paste(frames[int(frame)], (448 * col, 0))
         poster.save(directory / f"{number:02d}.png")
         posters.append(poster)
         selection.append(dict(id=sample["id"], mask_frame_indices=sample["mask_frame_indices"].tolist()))
-    overview = Image.new("RGB", (1344, 520 * len(posters)), "white")
+    overview = Image.new("RGB", (448 * dataset.mask_count, 520 * len(posters)), "white")
     for row, poster in enumerate(posters):
         overview.paste(poster, (0, 520 * row))
     overview.save(directory / "overview.png")

@@ -33,5 +33,34 @@
   "refinement_aggregation": "reliability_attention",
   "aggregation_dim": 32,
   "aggregation_sigma_px": 64.0,
-  "aggregation_eps": 0.001
+  "aggregation_eps": 0.001,
+  "image_pretraining": {
+    "data_roots": {
+      "echonet": "../data/echonet_dynamic",
+      "echoxflow": "data/echoxflow/cycle5"
+    },
+    "run_dir": "runs/pretraining/{image_source}_{image_videos}_{variant}_seed{seed}",
+    "max_steps": 7465,
+    "warmup_steps": 157,
+    "checkpoint_interval": 100,
+    "selection_mode": "last",
+    "sampling_mode": "source_quota_permutation",
+    "temporal_deformation_weight": 0
+  },
+  "pretraining": {
+    "data_root": "data/pretraining/camus",
+    "run_dir": "runs/pretraining/camus_seed{seed}",
+    "max_steps": 20000,
+    "warmup_steps": 157,
+    "checkpoint_interval": 100,
+    "synthetic_correspondence_weight": 0.08448648635011431,
+    "synthetic_correspondence_mode": "features",
+    "heldout_data_root": "data/echoxflow/cycle5",
+    "sources": [
+      "camus"
+    ],
+    "selection_mode": "last",
+    "sampling_mode": "source_quota_permutation",
+    "temporal_deformation_weight": 0
+  }
 }

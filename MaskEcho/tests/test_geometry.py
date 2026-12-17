@@ -263,7 +263,7 @@ class GeometryTests(unittest.TestCase):
         ]
         self.assertEqual(aggregate(rows, "dice"), 0.25)
 
-    def test_segmentation_reads_only_three_fixed_frames(self):
+    def test_segmentation_reads_only_the_fixed_annotated_frames(self):
         sample = dict(
             id="v",
             exam_id="e",
@@ -275,10 +275,13 @@ class GeometryTests(unittest.TestCase):
             timestamps=np.arange(6) / 10,
             pixel_to_mm=np.eye(3),
         )
-        with patch("maskecho.training.segmentation.ThreeMaskDataset", return_value=[sample]) as reader:
-            ds = LabeledFrames("unused", "train")
-        reader.assert_called_once_with("unused", "train")
-        self.assertEqual([int(ds[i]["image"]) for i in range(len(ds))], [0, 2, 5])
+        for indices in ([0, 2, 5], [0, 1, 2, 4, 5]):
+            sample["masks"] = np.ones((len(indices), 1, 1, 1), bool)
+            sample["mask_frame_indices"] = np.asarray(indices)
+            with patch("maskecho.training.segmentation.SparseMaskDataset", return_value=[sample]) as reader:
+                ds = LabeledFrames("unused", "train")
+            reader.assert_called_once_with("unused", "train")
+            self.assertEqual([int(ds[i]["image"]) for i in range(len(ds))], indices)
         with self.assertRaises(ValueError):
             LabeledFrames("unused", "test")
 

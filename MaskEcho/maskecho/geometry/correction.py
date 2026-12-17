@@ -16,12 +16,17 @@ from maskecho.geometry.grid import (
 
 
 def conjugate_gradient(operator, rhs, diagonal, steps, rtol):
+    """预条件可取逐元素对角项，或直接计算逆算子作用的可调用对象。"""
+
+    def precondition(r):
+        return diagonal(r) if callable(diagonal) else r / diagonal
+
     value = torch.zeros_like(rhs)
     residual = rhs
     initial = residual.square().sum().sqrt()
     if initial.detach().item() <= torch.finfo(rhs.dtype).eps:
         return value, dict(iterations=0, relative_residual=0.0, converged=True, status="zero_rhs")
-    preconditioned = residual / diagonal
+    preconditioned = precondition(residual)
     direction = preconditioned
     rz = (residual * preconditioned).sum()
     relative = 1.0
@@ -36,7 +41,7 @@ def conjugate_gradient(operator, rhs, diagonal, steps, rtol):
         relative = (residual.square().sum().sqrt() / initial).detach().item()
         if relative <= rtol:
             break
-        preconditioned = residual / diagonal
+        preconditioned = precondition(residual)
         next_rz = (residual * preconditioned).sum()
         direction = preconditioned + (next_rz / rz) * direction
         rz = next_rz

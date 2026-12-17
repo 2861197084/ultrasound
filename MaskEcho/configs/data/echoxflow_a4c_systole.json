@@ -1,7 +1,7 @@
 {
-  "raw_root": "/root/ultrasound/data/echoxflow/raw",
+  "raw_root": "../data/echoxflow/raw",
   "output_dir": "data/echoxflow_a4c_k1",
-  "data_revision": "d907c536cae16750b9e46f269a27befd4979ebdd",
+  "data_revision": "6e2d58e5d465578306fd2d52882395705bbdadad",
   "view": "4ch",
   "folds": {"train": [0, 1, 2], "validation": [3], "test": [4]},
   "image_size": 448,

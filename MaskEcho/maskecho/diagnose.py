@@ -1,8 +1,9 @@
-"""用固定权重定位运动误差或标定成对形变，不执行训练。"""
+"""只读查看训练进度，或用固定权重定位运动误差、标定成对形变。"""
 
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
 from maskecho.utils.progress import add_progress_arguments
 
@@ -10,8 +11,11 @@ from maskecho.utils.progress import add_progress_arguments
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    progress = commands.add_parser("progress", help="只读查看最近训练的进度、损失和验证趋势")
+    progress.add_argument("runs", type=Path, nargs="*", help="训练目录，默认最近更新历史的三组")
+    progress.add_argument("--watch", action="store_true", help="每两秒刷新，按 Ctrl+C 退出查看")
     paired = commands.add_parser("paired-warp", help="只用训练划分标定形变损失权重")
-    temporal = commands.add_parser("temporal", help="时序头干预")
+    temporal = commands.add_parser("temporal", help="三张标注的双向 GRU 时序头干预")
     aggregation = commands.add_parser("aggregation", help="可靠性聚合开关和冻结基线对照")
     pairs = commands.add_parser("pairs", help="帧对原型的输入敏感性")
     mechanism = commands.add_parser("mechanism", help="固定几何缓存下的校正和梯度诊断")
@@ -44,6 +48,13 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "progress":
+        from maskecho.diagnostics.training import show_progress
+
+        try:
+            return show_progress(args.runs, watch=args.watch)
+        except (OSError, KeyError, ValueError) as exc:
+            parser.error(str(exc))
     if args.command == "paired-warp":
         from maskecho.diagnostics.paired_warp import paired_gradient_calibration
 

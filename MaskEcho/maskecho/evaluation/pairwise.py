@@ -15,6 +15,7 @@ from maskecho.geometry.correction import GeometryCorrector
 from maskecho.geometry.grid import jacobian_determinant, observe_boundary, track_points
 from maskecho.losses.motion import dense_mapping, image_coordinates, sample_image
 from maskecho.utils.experiment import ROOT
+from maskecho.utils.progress import Progress
 
 
 def validation_references(root, ids):
@@ -95,6 +96,9 @@ def evaluate(
     output_dir=None,
     safeguard=False,
     modes=None,
+    *,
+    progress="off",
+    progress_interval=30.0,
 ):
     began = time.monotonic()
     model.eval()
@@ -125,7 +129,10 @@ def evaluate(
     if output_dir is not None:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
-    for sample in samples:
+    display = Progress(
+        len(samples), "Validate pairs", mode=progress, interval=progress_interval, multiline=True
+    )
+    for sample in display.track(samples):
         reference = references[sample["id"]]
         frame_lookup = {int(t): i for i, t in enumerate(reference["frame_indices"])}
         if 0 not in frame_lookup:
@@ -215,6 +222,10 @@ def evaluate(
                 **{f"{mode}_points": np.stack(value) for mode, value in trajectories.items()},
                 **{f"{mode}_grids": np.stack(value) for mode, value in saved_grids.items()},
             )
+        if display.mode != "off":
+            value = aggregate(rows["proposal"], "epe_mm")
+            if value is not None:
+                display.fields["proposal_EPE"] = f"{value:.4f}mm"
     metric_names = (
         "epe_mm",
         "interior_epe_mm",

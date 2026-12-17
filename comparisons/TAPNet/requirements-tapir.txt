@@ -1,0 +1,4 @@
+torch==2.5.1
+dm-tree==0.1.9
+einshape==1.0
+numpy==2.2.6

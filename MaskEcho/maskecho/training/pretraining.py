@@ -1,4 +1,4 @@
-"""多源预训练，按更新步调度验证、选模与断点恢复。"""
+"""CAMUS 区域预训练与纯图像合成运动预训练，按更新步调度与恢复。"""
 
 from __future__ import annotations
 
@@ -11,10 +11,12 @@ import time
 import numpy as np
 import torch
 
-from maskecho.data.datasets import SparseMaskDataset
-from maskecho.data.multisource.dataset import ANNOTATED_SCHEMA, MultisourceMaskDataset
+from maskecho.data.datasets import SparseMaskDataset, load_echo_manifest
+from maskecho.data.multisource.appearance import AppearanceDataset
+from maskecho.data.multisource.dataset import CamusMaskDataset
 from maskecho.evaluation.cycle import evaluate_sequence
 from maskecho.geometry.observations import sample_observations
+from maskecho.losses.correspondence import image_motion_loss
 from maskecho.losses.motion import MotionLoss
 from maskecho.models.matching import MotionProposal
 from maskecho.training.checkpoints import TrainingCheckpoint, atomic_checkpoint, open_training_run
@@ -37,16 +39,36 @@ from maskecho.utils.experiment import (
     source_files,
     write_json,
 )
-from maskecho.utils.progress import Progress
+from maskecho.utils.progress import TrainingProgress
 
 
-def pretraining_data(cfg, device, rng):
+def pretraining_data(cfg, device, rng, *, progress="off", progress_interval=30.0):
     """按来源设定抽样概率。核验清单、图像指纹及验证队列隔离后才构造模型。"""
     steps = cfg["max_steps"]
     validation_driven = cfg["selection_mode"] == "validation_best"
     require_full_coverage = cfg.get("require_full_coverage", False)
     root = ROOT / cfg["data_root"]
-    train = MultisourceMaskDataset(root, split="train", sources=cfg.get("sources"))
+    image_only = "image_source" in cfg
+    if image_only:
+        train = AppearanceDataset(
+            root,
+            ROOT / cfg["heldout_data_root"],
+            source=cfg["image_source"],
+            count=cfg["image_videos"],
+            seed=cfg.get("data_seed", cfg["seed"]),
+            workers=cfg["cpu_threads"],
+            progress=progress,
+            progress_interval=progress_interval,
+        )
+        if steps < len(train):
+            raise ValueError("Image pretraining budget cannot cover the selected videos")
+        files, manifest_sha256 = train.training_file_sha256, train.manifest_sha256
+    else:
+        train = CamusMaskDataset(root, split="train", sources=cfg.get("sources"))
+        files = {record["id"]: sha256(root / record["training_file"]) for record in train.records}
+        if any(files[record["id"]] != record["sha256"] for record in train.records):
+            raise ValueError("A pretraining file does not match the frozen manifest SHA256")
+        manifest_sha256 = sha256(root / "manifest.json")
     sources, groups, probabilities = source_sampling(train.records)
     sampling_mode = cfg.get("sampling_mode", "with_replacement")
     if sampling_mode not in ("with_replacement", "source_quota_permutation"):
@@ -58,41 +80,33 @@ def pretraining_data(cfg, device, rng):
         raise ValueError("Full-coverage selection requires source quota permutation sampling")
     if sampler is not None:
         sources, probabilities = sampler.sources, sampler.probabilities
-    manifest = json.loads((root / "manifest.json").read_text())
-    if validation_driven and manifest["schema"] != ANNOTATED_SCHEMA:
-        raise ValueError("Validation-driven pretraining requires the audited annotated data manifest")
-    if manifest["schema"] == ANNOTATED_SCHEMA:
-        supported = {"echonet_dynamic", "camus", "cardiacudc", "synthetic_camus", "segrwma", "hmcqu"}
-        declared = set(manifest["sources"])
-        selected_sources = declared if cfg.get("sources") is None else set(cfg["sources"])
-        if (
-            not declared
-            or not declared <= supported
-            or declared != {record["dataset_id"] for record in manifest["records"]}
-            or not selected_sources <= declared
-            or set(sources) != selected_sources
-        ):
-            raise ValueError(
-                "The annotated manifest source declarations and selected training sources do not match"
-            )
-        audit = manifest.get("image_audit", {})
-        heldout = json.loads((ROOT / cfg["heldout_data_root"] / "manifest.json").read_text())
-        heldout_count = sum(r["split"] in ("validation", "test") for r in heldout["records"])
-        if (
-            audit.get("passed") is not True
-            or audit.get("cache_records_checked") != len(manifest["records"])
-            or audit.get("echoxflow_heldout_records") != heldout_count
-            or audit.get("matches") != []
-            or audit.get("echoxflow_manifest_fingerprint") != heldout["fingerprint"]
-        ):
-            raise ValueError("The annotated data have not passed the frozen EchoXFlow isolation audit")
-    files = {record["id"]: sha256(root / record["training_file"]) for record in train.records}
-    if any(files[record["id"]] != record["sha256"] for record in train.records):
-        raise ValueError("A pretraining file does not match the frozen manifest SHA256")
+    manifest = train.manifest
+    declared = set(manifest["sources"])
+    selected = declared if cfg.get("sources") is None else set(cfg["sources"])
+    if (
+        declared != {row["dataset_id"] for row in manifest["records"]}
+        or not selected <= declared
+        or selected != set(sources)
+    ):
+        raise ValueError("Manifest source declarations and selected training sources do not match")
+    audit = manifest.get("image_audit", {})
+    heldout = load_echo_manifest(ROOT / cfg["heldout_data_root"])
+    heldout_count = sum(r["split"] in ("validation", "test") for r in heldout["records"])
+    if (
+        audit.get("passed") is not True
+        or audit.get("cache_records_checked") != len(manifest["records"])
+        or not heldout_count
+        or audit.get("echoxflow_heldout_records") != heldout_count
+        or audit.get("matches") != []
+        or audit.get("echoxflow_manifest_fingerprint") != heldout["fingerprint"]
+    ):
+        raise ValueError("Pretraining data have not passed the current EchoXFlow isolation audit")
     info = provenance(cfg, source_files())
     info.update(
         data_fingerprint=manifest["fingerprint"],
-        manifest_sha256=sha256(root / "manifest.json"),
+        audited_target_fingerprint=heldout["fingerprint"],
+        manifest_sha256=manifest_sha256,
+        image_audit=audit,
         training_file_sha256=files,
         train_records=train.records,
         backbone_sha256=sha256(ROOT / cfg["backbone_weights"]),
@@ -122,9 +136,9 @@ def pretraining_data(cfg, device, rng):
             else "不读取任何真实点轨迹；固定更新预算选择last，无验证选模"
         ),
         label_budget=(
-            "每段最多16真实帧，2至16张区域或轮廓标注，具体帧号由冻结清单确定"
-            if manifest["schema"] == ANNOTATED_SCHEMA
-            else "按真实时间排序的两标注端点片段，每段仅两张端点mask；图像帧由冻结数据配置确定"
+            "每段训练视频固定一张真实底图，不读标注；监督只来自程序生成的二维形变"
+            if image_only
+            else "CAMUS 官方训练集每个合格病例仅用两张人工心肌标注，帧号见冻结清单"
         ),
         device=str(device),
         gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
@@ -133,7 +147,7 @@ def pretraining_data(cfg, device, rng):
     if validation_driven:
         validation_root = ROOT / cfg["validation_data_root"]
         validation = SparseMaskDataset(validation_root, "validation")
-        validation_manifest = json.loads((validation_root / "manifest.json").read_text())
+        validation_manifest = load_echo_manifest(validation_root)
         if (
             not len(validation)
             or validation.schema != 2
@@ -152,6 +166,23 @@ def pretraining_data(cfg, device, rng):
             },
         )
     return train, validation, sampler, sources, groups, probabilities, info
+
+
+def image_update(model, sample, cfg, optimizer, device, update_index):
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    loss, stats = image_motion_loss(model, sample, cfg, device, update_index)
+    if not torch.isfinite(loss):
+        raise FloatingPointError(f"Nonfinite image motion loss: {sample['id']}")
+    loss.backward()
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["gradient_clip"], error_if_nonfinite=True)
+    optimizer.step()
+    return dict(
+        loss=dict(total=float(loss.detach())),
+        gradient_norm=float(norm),
+        frames=cfg["image_motion"]["frames"],
+        image_motion=stats,
+    )
 
 
 def restore_pretraining(checkpoint, run, sampler, validation_driven):
@@ -196,7 +227,9 @@ def run_pretraining(cfg, args):
     device = setup_training(cfg, args)
     run = ROOT / cfg["run_dir"]
     rng = np.random.default_rng(cfg.get("data_seed", cfg["seed"]))
-    train, validation, sampler, sources, groups, probabilities, info = pretraining_data(cfg, device, rng)
+    train, validation, sampler, sources, groups, probabilities, info = pretraining_data(
+        cfg, device, rng, progress=args.progress, progress_interval=args.progress_interval
+    )
     model = MotionProposal(cfg).to(device)
     initial = hashlib.sha256()
     for name, parameter in sorted(model.named_parameters()):
@@ -210,7 +243,8 @@ def run_pretraining(cfg, args):
     open_training_run(run, info, args.resume)
     optimizer = motion_optimizer(model, cfg)
     scheduler = motion_schedule(optimizer, cfg, steps, warmup)
-    loss_fn = MotionLoss(cfg["loss"]).to(device)
+    image_only = "image_source" in cfg
+    loss_fn = None if image_only else MotionLoss(cfg["loss"]).to(device)
     state = dict(
         global_step=0,
         source_draws={source: 0 for source in sources},
@@ -235,6 +269,7 @@ def run_pretraining(cfg, args):
             global_step=state["global_step"],
             backbone_sha256=info["backbone_sha256"],
             data_fingerprint=info["data_fingerprint"],
+            audited_target_fingerprint=info["audited_target_fingerprint"],
             **(dict(data_coverage=sampler.coverage()) if require_full_coverage else {}),
         )
 
@@ -308,11 +343,14 @@ def run_pretraining(cfg, args):
         ),
         flush=True,
     )
-    with Progress(
+    with TrainingProgress(
         steps,
         "Pretrain",
         initial=state["global_step"],
-        unit="update",
+        history=history,
+        index="step",
+        best=state.get("best_epe_mm"),
+        best_at=state.get("best_step"),
         mode=args.progress,
         interval=args.progress_interval,
     ) as display:
@@ -325,16 +363,20 @@ def run_pretraining(cfg, args):
             sample = train[index]
             began = time.monotonic()
             learning_rates = [group["lr"] for group in optimizer.param_groups]
-            result = sequence_update(
-                model,
-                sample,
-                cfg,
-                optimizer,
-                loss_fn,
-                device,
-                sample_observations(sample),
-                update_index=state["global_step"] + 1,
-            )
+            update_index = state["global_step"] + 1
+            if image_only:
+                result = image_update(model, sample, cfg, optimizer, device, update_index)
+            else:
+                result = sequence_update(
+                    model,
+                    sample,
+                    cfg,
+                    optimizer,
+                    loss_fn,
+                    device,
+                    sample_observations(sample),
+                    update_index=update_index,
+                )
             scheduler.step()
             elapsed = time.monotonic() - began
             state["global_step"] += 1
@@ -354,20 +396,27 @@ def run_pretraining(cfg, args):
                 id=sample["id"],
                 seconds=elapsed,
                 learning_rates=learning_rates,
-                annotations=len(sample["mask_frame_indices"]),
+                annotations=0 if image_only else len(sample["mask_frame_indices"]),
                 sampling_group=train.records[index].get("sampling_group", sample["id"]),
                 **result,
             )
-            display.update(source=source, loss=f"{result['loss']['total']:.6f}")
+            if image_only:
+                display.fields["synthetic_EPE"] = f"{result['image_motion']['synthetic_epe_px']:.2f}px"
+            display.step(result["loss"]["total"], learning_rates, source=source)
             validation_due = validation_driven and (
                 state["global_step"] % interval == 0 or state["global_step"] == steps
             )
             if validation_due:
                 with display.paused():
                     row.update(validate())
-                    display.write(
-                        f"Validation step {state['global_step']}: EPE={row['validation_epe_mm']:.6f} mm; "
-                        f"best step={state['best_step']}; stagnant={scheduler.stagnant_epochs}"
+                    display.validation(
+                        state["global_step"],
+                        row["validation_epe_mm"],
+                        state["best_epe_mm"],
+                        state["best_step"],
+                        improved=state["best_step"] == state["global_step"],
+                        eligible=row["selection_eligible"],
+                        extra=f"stagnant={scheduler.stagnant_epochs}",
                     )
             checkpoint.record(row, history, echo=args.progress == "off")
             if (
@@ -400,6 +449,14 @@ def run_pretraining(cfg, args):
         unique_sampling_groups=len({(row["dataset_id"], row["sampling_group"]) for row in history}),
         annotation_exposures=sum(row["annotations"] for row in history),
     )
+    if image_only:
+        if selection["unique_video_records"] != len(train) or not sampler.coverage()["complete"]:
+            raise ValueError("Image pretraining ended with incomplete video coverage")
+        selection.update(
+            real_image_exposures=state["global_step"],
+            generated_image_exposures=state["image_exposures"] - state["global_step"],
+            data_coverage=sampler.coverage(),
+        )
     if validation_driven:
         used = history[: state["best_step"]]
         selection.update(

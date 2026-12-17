@@ -1,4 +1,4 @@
-"""准备 EchoXFlow 整周期数据、时相索引和多源稀疏标注缓存。"""
+"""准备 EchoXFlow 整周期数据、时相索引和 CAMUS 训练缓存。"""
 
 from __future__ import annotations
 
@@ -17,21 +17,14 @@ def build_parser():
     phases = commands.add_parser("phases", help="仅从已有完整周期缓存导出时相")
     phases.add_argument("--data-root", type=Path, required=True)
 
-    sources = commands.add_parser("multisource", help="准备一个多源预训练数据来源")
-    sources.add_argument(
-        "--source",
-        required=True,
-        choices=("echonet_dynamic", "camus", "cardiacudc", "synthetic_camus", "segrwma", "hmcqu"),
-    )
-    sources.add_argument(
-        "--sampling", choices=("endpoints", "annotated"), required=True, help="端点取样或优先保留已标注帧"
-    )
-    sources.add_argument("--raw", type=Path, required=True)
-    sources.add_argument("--reuse-root", type=Path, help="annotated 依赖的端点缓存，加入 HMC-QU 时为五源缓存")
-    audit = commands.add_parser("audit", help="核验多源缓存及其与保留队列的影像隔离")
+    camus = commands.add_parser("camus", help="排除仿真来源病例，准备官方训练集的人工 ED/ES 心肌标注")
+    camus.add_argument("--raw", type=Path, default=ROOT.parent / "data/camus")
+    audit = commands.add_parser("audit", help="核对 CAMUS 缓存与 EchoXFlow 留出集的影像隔离")
     audit.add_argument("--echoxflow-root", type=Path, required=True)
-    for subparser in (sources, audit):
-        subparser.add_argument("--output", type=Path, required=True, help="多源缓存目录")
+    for subparser in (camus, audit):
+        subparser.add_argument(
+            "--output", type=Path, default=Path("data/pretraining/camus"), help="CAMUS 训练缓存目录"
+        )
         subparser.add_argument("--workers", type=int, default=4)
     return parser
 
@@ -62,14 +55,9 @@ def main(argv=None):
         audit_images(args)
         return
 
-    if (args.sampling == "annotated") != (args.reuse_root is not None):
-        parser.error("Only annotated sampling requires --reuse-root")
-    args.raw = (ROOT / args.raw).resolve()
-    if args.reuse_root is not None:
-        args.reuse_root = (ROOT / args.reuse_root).resolve()
-    from maskecho.data.multisource.manifest import prepare_source
+    from maskecho.data.multisource.manifest import prepare_camus
 
-    prepare_source(args)
+    prepare_camus((ROOT / args.raw).resolve(), args.output, args.workers)
 
 
 if __name__ == "__main__":

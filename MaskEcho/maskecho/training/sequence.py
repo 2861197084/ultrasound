@@ -23,6 +23,7 @@ from maskecho.training.optimization import (
     motion_schedule,
     setup_training,
 )
+from maskecho.training.sampling import cycle_order, training_exam_subset
 from maskecho.training.settings import configure_cycle
 from maskecho.training.step import sequence_update
 from maskecho.utils.experiment import (
@@ -32,7 +33,7 @@ from maskecho.utils.experiment import (
     source_files,
     write_json,
 )
-from maskecho.utils.progress import Progress
+from maskecho.utils.progress import TrainingProgress
 
 
 def cycle_datasets(cfg):
@@ -54,6 +55,10 @@ def cycle_datasets(cfg):
     manifest = json.loads((root / "manifest.json").read_text())
     if manifest["schema"] != 2:
         raise ValueError("Whole-cycle training requires the separately prepared schema2 data")
+    if cfg.get("train_exams") is not None:
+        train.records = training_exam_subset(
+            train.records, cfg["train_exams"], cfg.get("data_seed", cfg["seed"])
+        )
     if cfg.get("paired_warp", "none") != "none" and (
         train.mask_count != 5
         or manifest["provenance"]["config"]["mask_selection"] != "ED_systolemid_ES_diastolemid_ED2"
@@ -78,6 +83,7 @@ def cycle_metadata(cfg, device, train, validation, manifest, phase_calibration):
     if phase_calibration:
         info["phase_indices_sha256"] = sha256(root / "phase_indices.json")
     info.update(
+        updates_per_epoch=sum(r["split"] == "train" for r in manifest["records"]),
         data_fingerprint=manifest["fingerprint"],
         manifest_sha256=sha256(root / "manifest.json"),
         training_file_sha256={
@@ -195,8 +201,9 @@ def run_sequence(cfg, args):
     model, teacher, parent_sample_rng = initialize_cycle_model(cfg, info, device)
     open_training_run(run, info, args.resume)
     optimizer = motion_optimizer(model, cfg)
-    steps = cfg["epochs"] * len(train)
-    scheduler = motion_schedule(optimizer, cfg, steps, cfg["warmup_epochs"] * len(train))
+    updates = info["updates_per_epoch"]
+    steps = cfg["epochs"] * updates
+    scheduler = motion_schedule(optimizer, cfg, steps, cfg["warmup_epochs"] * updates)
     loss_fn = MotionLoss(cfg["loss"]).to(device)
     rng = np.random.default_rng(cfg.get("data_seed", cfg["seed"]))
     if parent_sample_rng is not None:
@@ -246,6 +253,7 @@ def run_sequence(cfg, args):
                 started=True,
                 variant=cfg["variant"],
                 training_videos=len(train),
+                updates_per_epoch=updates,
                 validation_videos=len(validation),
                 total_updates=steps,
                 **{k: info[k] for k in ("parameters", "trainable_parameters")},
@@ -253,24 +261,28 @@ def run_sequence(cfg, args):
         ),
         flush=True,
     )
-    with Progress(
+    with TrainingProgress(
         steps,
         "Train",
         initial=state["global_step"],
-        unit="update",
+        history=history,
+        best=state["best_epe_mm"],
+        best_at=state.get("best_epoch"),
         mode=args.progress,
         interval=args.progress_interval,
-        epoch=f"{state['epoch'] + int(state['position'] < len(train))}/{cfg['epochs']}",
-        video=f"{state['position']}/{len(train)}",
+        epoch=f"{state['epoch'] + int(state['position'] < updates)}/{cfg['epochs']}",
+        video=f"{state['position']}/{updates}",
         **(dict(parent_epochs=parent["parent_epochs"]) if parent else {}),
     ) as display:
         while state["global_step"] < steps and not state.get("stopped_early", False):
             if state["position"] == len(state["order"]):
-                state["order"] = rng.permutation(len(train)).tolist()
+                state["order"] = cycle_order(len(train), updates, rng)
                 state["position"] = 0
             sample = train[state["order"][state["position"]]]
             if sample["id"] not in observations:
-                observations[sample["id"]] = sample_observations(sample)
+                observations[sample["id"]] = sample_observations(
+                    sample, include_arc=cfg.get("wall_arc_weight", 0.0) > 0
+                )
             began = time.monotonic()
             learning_rates = [group["lr"] for group in optimizer.param_groups]
             result = sequence_update(
@@ -292,7 +304,7 @@ def run_sequence(cfg, args):
             state["order_sha256"] = hashlib.sha256(
                 bytes.fromhex(state["order_sha256"]) + sample["id"].encode()
             ).hexdigest()
-            epoch_end = state["position"] == len(train)
+            epoch_end = state["position"] == updates
             row = dict(
                 global_step=state["global_step"],
                 epoch=state["epoch"] + int(epoch_end),
@@ -301,10 +313,11 @@ def run_sequence(cfg, args):
                 learning_rates=learning_rates,
                 **result,
             )
-            display.update(
+            display.step(
+                result["loss"]["total"],
+                learning_rates,
                 epoch=f"{state['epoch'] + 1}/{cfg['epochs']}",
-                video=f"{state['position']}/{len(train)}",
-                loss=f"{result['loss']['total']:.6f}",
+                video=f"{state['position']}/{updates}",
             )
             if parent:
                 row.update(
@@ -335,9 +348,15 @@ def run_sequence(cfg, args):
                         if improved:
                             state["best_epe_mm"] = score
                             state["best_epoch"] = state["epoch"]
-                        display.write(
-                            f"Validation epoch={state['epoch']} EPE={score:.6f} mm "
-                            f"best={state['best_epe_mm']:.6f} mm (epoch={state['best_epoch']})"
+                        display.validation(
+                            state["epoch"],
+                            score,
+                            state["best_epe_mm"],
+                            state["best_epoch"],
+                            improved=improved,
+                            extra=f"stagnant={scheduler.stagnant_epochs}"
+                            if schedule_mode == "validation_plateau"
+                            else "",
                         )
             checkpoint.record(row, history, echo=args.progress == "off")
             if improved or epoch_end or state["global_step"] % cfg["checkpoint_interval"] == 0:
